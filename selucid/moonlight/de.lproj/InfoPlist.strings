@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Wird verwendet, um Mikrofonton für das Streaming an den Host aufzunehmen.";
+"NSInputMonitoringUsageDescription" = "Wird verwendet, um Mauseingaben mit hoher Rate für eine Streaming-Steuerung mit geringer Latenz zu erfassen.";
+"NSLocalNetworkUsageDescription" = "Wird verwendet, um Game-Streaming-Hosts im lokalen Netzwerk zu finden und eine Verbindung herzustellen.";

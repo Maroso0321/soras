@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Se usa para capturar el audio del micrófono y transmitirlo al host.";
+"NSInputMonitoringUsageDescription" = "Se usa para capturar la entrada del ratón a alta frecuencia y ofrecer controles de streaming de baja latencia.";
+"NSLocalNetworkUsageDescription" = "Se usa para encontrar hosts de streaming de juegos en tu red local y conectarte a ellos.";

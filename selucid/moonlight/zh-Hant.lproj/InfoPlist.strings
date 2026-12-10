@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "用於擷取麥克風音訊並串流到主機。";
+"NSInputMonitoringUsageDescription" = "用於擷取高回報率的滑鼠輸入，以提供低延遲的串流操控。";
+"NSLocalNetworkUsageDescription" = "用於在區域網路中尋找並連線到遊戲串流主機。";

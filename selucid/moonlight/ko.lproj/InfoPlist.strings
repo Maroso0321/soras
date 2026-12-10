@@ -1,0 +1,6 @@
+/* macOS가 마이크 권한을 물을 때 보여 주는 글 */
+"NSMicrophoneUsageDescription" = "마이크 소리를 호스트로 스트리밍하는 데 사용합니다.";
+/* macOS가 입력 모니터링 권한을 물을 때 보여 주는 글 */
+"NSInputMonitoringUsageDescription" = "지연이 낮은 스트리밍 조작을 위해 높은 보고율의 마우스 입력을 받는 데 사용합니다.";
+/* macOS가 로컬 네트워크 권한을 물을 때 보여 주는 글 */
+"NSLocalNetworkUsageDescription" = "로컬 네트워크에서 게임 스트리밍 호스트를 찾아 연결하는 데 사용합니다.";

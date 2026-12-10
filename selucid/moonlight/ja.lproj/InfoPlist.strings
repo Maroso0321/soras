@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "ホストにストリーミングするマイクの音声を取り込むために使用します。";
+"NSInputMonitoringUsageDescription" = "低遅延のストリーミング操作のため、高レートのマウス入力を取り込むために使用します。";
+"NSLocalNetworkUsageDescription" = "ローカルネットワーク上のゲームストリーミングホストを検出して接続するために使用します。";
