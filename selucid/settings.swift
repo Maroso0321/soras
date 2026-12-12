@@ -1336,8 +1336,8 @@ struct PlainStream: View {
         let newer = m.live.phoneV2 || !m.live.phoneLinked
         VStack(alignment: .leading, spacing: 12) {
             PlainBox {
-                PlainSwitch(title: T("다이나믹 아일랜드에 설정 표시"),
-                            text: T("끄면 다이나믹 아일랜드에는 상태, 소리, 전체 화면, 전원만 남고 설정은 이 창에서 바꿉니다."),
+                PlainSwitch(title: T("플로팅 바에 설정 표시"),
+                            text: T("끄면 플로팅 바에는 상태, 소리, 전체 화면, 전원만 남고 설정은 이 창에서 바꿉니다."),
                             on: Binding(get: { m.pillSettings }, set: { m.setPillSettings($0) }))
             }
             PlainBox {

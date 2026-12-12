@@ -178,7 +178,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             open.keyEquivalent = ","; open.keyEquivalentModifierMask = [.command]
             menu.addItem(open)
             menu.addItem(.separator())
-            menu.addItem(ActionItem(T("다이나믹 아일랜드에 설정 표시"), on: false) { [m] in m.setPillSettings(true) })
+            menu.addItem(ActionItem(T("플로팅 바에 설정 표시"), on: false) { [m] in m.setPillSettings(true) })
             return
         }
         if menu === appMenu {
@@ -205,7 +205,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             fs.keyEquivalentModifierMask = [.command, .control]
             menu.addItem(fs)
             menu.addItem(.separator())
-            menu.addItem(ActionItem(T("다이나믹 아일랜드에 설정 표시"), on: m.pillSettings) { [m] in m.setPillSettings(!m.pillSettings) })
+            menu.addItem(ActionItem(T("플로팅 바에 설정 표시"), on: m.pillSettings) { [m] in m.setPillSettings(!m.pillSettings) })
             menu.addItem(.separator())
             menu.addItem(ActionItem(T("스트리밍 상태 표시"), on: s.hudOn) { [m] in m.setHud(!m.state.hudOn) })
             let hud = m.hud

@@ -1957,7 +1957,7 @@ struct StreamBlocks: View {
             .pieceGlass(Capsule(), interactive: true)
             .glassEffectID("stream-leave", in: ns)
             .frame(width: width)
-            .help(T("다이나믹 아일랜드에는 상태, 소리, 전체 화면, 전원만 남습니다. 설정은 메뉴 막대의 설정 메뉴에서 엽니다."))
+            .help(T("플로팅 바에는 상태, 소리, 전체 화면, 전원만 남습니다. 설정은 메뉴 막대의 설정 메뉴에서 엽니다."))
         }
         .font(.system(size: 13))
     }
