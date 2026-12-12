@@ -135,8 +135,15 @@ final class GlassLight: NSView {
              : [c.withAlphaComponent(1).cgColor, c.withAlphaComponent(0.8).cgColor, c.withAlphaComponent(0).cgColor]
     }
     /// (the drops stay grey: the colour is the large light's alone)
-    private func paint(_ c: NSColor) {
-        flood.colors = Self.stops(c, soft: false); flood.locations = [0, 0.6, 1]
+    private func paint(_ c: NSColor) { paint(PictureTones(c)) }
+    /// The large light in the picture's own colours: its middle's in the middle, around that the colour of
+    /// what is around the middle, and the colour of its edges outermost, each running into the next. The
+    /// light is 2.1 times the glass's longer side across, so the picture's middle fifth ends about a tenth
+    /// of the way out, the ring around it at three tenths, and the edges near a half.
+    private func paint(_ t: PictureTones) {
+        flood.colors = [t.centre.cgColor, t.centre.cgColor, t.ring.cgColor, t.outer.cgColor,
+                        t.outer.withAlphaComponent(0.8).cgColor, t.outer.withAlphaComponent(0).cgColor]
+        flood.locations = [0, 0.05, 0.2, 0.4, 0.62, 1]
     }
 
     private func place() {
@@ -184,13 +191,14 @@ final class GlassLight: NSView {
     }
 
     /// The large light is there at once, spread over the whole glass, in this colour (the way out starts so)
-    func flood(_ c: NSColor) {
-        colour = c
+    func flood(_ c: NSColor) { flood(PictureTones(c)) }
+    func flood(_ t: PictureTones) {
+        colour = t.ring
         wide = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         flood.removeAllAnimations()
-        paint(c)
+        paint(t)
         flood.transform = CATransform3DIdentity
         flood.opacity = 0.95
         CATransaction.commit()
@@ -198,14 +206,17 @@ final class GlassLight: NSView {
 
     /// A light of this colour drops in the middle of the glass and spreads over it; `then` once it has
     /// spread over nearly all of it
-    func drop(_ c: NSColor, then: @escaping () -> Void) {
-        guard !GlassStage.reduced else { flood(c); then(); return }
-        colour = c
+    func drop(_ c: NSColor, then: @escaping () -> Void) { drop(PictureTones(c), then: then) }
+    /// (in the picture's colours: the drop lands in the colour of its middle, and as it spreads the colours
+    /// of what is around the middle and of the edges follow it out)
+    func drop(_ t: PictureTones, then: @escaping () -> Void) {
+        guard !GlassStage.reduced else { flood(t); then(); return }
+        colour = t.ring
         wide = true
         let seconds = 1.9 * SLOW
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        paint(c)
+        paint(t)
         flood.transform = CATransform3DIdentity
         flood.opacity = 0.95
         CATransaction.commit()
@@ -313,7 +324,7 @@ final class GlassStage: NSWindow {
     }
     /// Fades away and is gone
     func leave(_ seconds: Double = 0.5, then: @escaping () -> Void = {}) {
-        Fade.window(self, to: 0, seconds) { [self] in orderOut(nil); then() }
+        Fade.window(self, to: 0, seconds) { [self] in parent?.removeChildWindow(self); orderOut(nil); then() }
     }
 }
 
@@ -371,6 +382,44 @@ enum PictureColour {
         return NSColor(hue: h, saturation: min(1, s * 1.15), brightness: max(b, 0.38), alpha: 1)
     }
     static func of(_ buffer: CVPixelBuffer) -> NSColor? { of(CIImage(cvPixelBuffer: buffer)) }
+
+    /// The average of a part of a picture, as it is (not lifted): red, green, blue, 0...1
+    private static func average(_ image: CIImage, _ part: CGRect) -> (CGFloat, CGFloat, CGFloat)? {
+        guard !part.isEmpty,
+              let f = CIFilter(name: "CIAreaAverage", parameters: [kCIInputImageKey: image, kCIInputExtentKey: CIVector(cgRect: part)]),
+              let out = f.outputImage else { return nil }
+        var px = [UInt8](repeating: 0, count: 4)
+        context.render(out, toBitmap: &px, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        return (CGFloat(px[0]) / 255, CGFloat(px[1]) / 255, CGFloat(px[2]) / 255)
+    }
+    private static func lifted(_ c: (CGFloat, CGFloat, CGFloat)) -> NSColor {
+        let k = { (v: CGFloat) in min(max(v, 0), 1) }
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        NSColor(srgbRed: k(c.0), green: k(c.1), blue: k(c.2), alpha: 1).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        return NSColor(hue: h, saturation: min(1, s * 1.15), brightness: max(b, 0.38), alpha: 1)
+    }
+    /// The picture cut in five by five: the colour of the piece in the middle, of the eight pieces around
+    /// it, and of the sixteen at the edges (each the average of its pieces)
+    static func tones(of image: CIImage) -> PictureTones? {
+        let e = image.extent
+        guard !e.isEmpty, !e.isInfinite else { return nil }
+        let w = e.width / 5, h = e.height / 5
+        guard let all = average(image, e),
+              let nine = average(image, CGRect(x: e.minX + w, y: e.minY + h, width: w * 3, height: h * 3)),
+              let one = average(image, CGRect(x: e.minX + w * 2, y: e.minY + h * 2, width: w, height: h)) else { return nil }
+        // (the ring is the nine without the one, the edge all twenty-five without the nine)
+        let ring = ((nine.0 * 9 - one.0) / 8, (nine.1 * 9 - one.1) / 8, (nine.2 * 9 - one.2) / 8)
+        let outer = ((all.0 * 25 - nine.0 * 9) / 16, (all.1 * 25 - nine.1 * 9) / 16, (all.2 * 25 - nine.2 * 9) / 16)
+        var t = PictureTones(centre: lifted(one), ring: lifted(ring), outer: lifted(outer))
+        t.raw = [one.0, one.1, one.2, ring.0, ring.1, ring.2, outer.0, outer.1, outer.2]
+        return t
+    }
+    static func tones(of buffer: CVPixelBuffer) -> PictureTones? { tones(of: CIImage(cvPixelBuffer: buffer)) }
+    /// (of the picture a display layer is showing now: nil until it has shown one)
+    static func tones(of layer: AVSampleBufferDisplayLayer) -> PictureTones? {
+        layer.sampleBufferRenderer.displayedPixelBuffer().flatMap { tones(of: $0) }
+    }
     static func of(_ image: CGImage) -> NSColor? { of(CIImage(cgImage: image)) }
     /// The picture a display layer is showing now (nil until it has shown one)
     static func of(_ layer: AVSampleBufferDisplayLayer) -> NSColor? {
@@ -383,6 +432,25 @@ enum PictureColour {
             else { try? line.write(to: url, atomically: true, encoding: .utf8) }
         }
         return c
+    }
+}
+
+/// A picture's colours for the light under the glass: of its middle, of what is around the middle, and of
+/// its edges (PictureColour.tones)
+struct PictureTones {
+    var centre: NSColor, ring: NSColor, outer: NSColor
+    /// The three as they were in the picture (not lifted), red green blue each: for telling two pictures apart
+    var raw: [CGFloat] = []
+    init(centre: NSColor, ring: NSColor, outer: NSColor) { self.centre = centre; self.ring = ring; self.outer = outer }
+    /// (one colour all over)
+    init(_ c: NSColor) { centre = c; ring = c; outer = c }
+    static let grey = PictureTones(GlassLight.grey)
+    /// Nearly black all over (a screen that is changing its resolution, a picture not there yet)
+    var dark: Bool { !raw.isEmpty && (raw.max() ?? 1) < 0.05 }
+    /// How far apart two pictures' colours are (0: the same; the largest difference of any one value)
+    func differs(from o: PictureTones) -> CGFloat {
+        guard raw.count == o.raw.count, !raw.isEmpty else { return 1 }
+        return zip(raw, o.raw).map { abs($0 - $1) }.max() ?? 1
     }
 }
 

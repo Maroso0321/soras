@@ -51,6 +51,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let appMenu = NSMenu()
     private var built: NSMenu?
     private let viewMenu = NSMenu(title: T("화면")), soundMenu = NSMenu(title: T("소리")), streamMenu = NSMenu(title: T("스트림"))
+    /// There only while the settings are off the pill (ChromeModel.pillSettings): the way to their window
+    private let settingsMenu = NSMenu(title: T("설정"))
     /// "Start the Android side by itself when the phone app is found" (the switch on the first screen)
     var autoStart: () -> Bool = { false }
     var setAutoStart: (Bool) -> Void = { _ in }
@@ -73,6 +75,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
         appMenu.autoenablesItems = false
         add(appMenu, to: main)
         fill(appMenu)   // the shortcuts must work before the menu was ever opened
+        if phone && !m.pillSettings {
+            settingsMenu.delegate = self
+            settingsMenu.autoenablesItems = false
+            add(settingsMenu, to: main)
+            fill(settingsMenu)   // (its shortcut, too, before the menu was ever opened)
+        }
         if phone {
             for menu in [viewMenu, soundMenu, streamMenu] {
                 menu.delegate = self
@@ -96,6 +104,57 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { fill(menu) }
 
+    /// The "설정" title in the app's own menu bar, asked of the menu bar itself (nil: it is not there, or not
+    /// laid out yet: a menu just put in has no place for a moment)
+    private func settingsTitleItem() -> (AXUIElement, NSRect)? {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let app = AXUIElementCreateApplication(getpid())
+        var bar: CFTypeRef?, kids: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXMenuBarAttribute as CFString, &bar) == .success, let bar,
+              CFGetTypeID(bar) == AXUIElementGetTypeID(),
+              AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &kids) == .success,
+              let items = kids as? [AXUIElement] else { return nil }
+        for i in items {
+            var t: CFTypeRef?, pos: CFTypeRef?, size: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(i, kAXTitleAttribute as CFString, &t) == .success,
+                  (t as? String) == settingsMenu.title,
+                  AXUIElementCopyAttributeValue(i, kAXPositionAttribute as CFString, &pos) == .success,
+                  AXUIElementCopyAttributeValue(i, kAXSizeAttribute as CFString, &size) == .success,
+                  let pos, let size, CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { continue }
+            var p = CGPoint.zero, z = CGSize.zero
+            AXValueGetValue(pos as! AXValue, .cgPoint, &p); AXValueGetValue(size as! AXValue, .cgSize, &z)
+            if z.width > 4, z.height > 4 { return (i, NSRect(x: p.x, y: top - p.y - z.height, width: z.width, height: z.height)) }
+        }
+        return nil
+    }
+    /// Where the "설정" title is on the screen whose menu bar is in use: `screen`, the one the stream's window
+    /// is on (every screen has a menu bar of its own, with the titles at the same places from its left end).
+    /// exact: the menu bar said so itself; otherwise a guess (the first title after the app's name).
+    func settingsTitle(on screen: NSScreen?) -> (rect: NSRect, exact: Bool) {
+        let scr = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let frame = scr?.frame ?? .zero
+        let barHeight = max(24, frame.maxY - (scr?.visibleFrame.maxY ?? frame.maxY))
+        if var r = settingsTitleItem()?.1 {
+            // (told for another screen's menu bar: the same place from the left on this one)
+            if let told = NSScreen.screens.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(NSPoint(x: r.midX, y: r.midY)) }), told != scr {
+                r.origin.x = frame.minX + (r.minX - told.frame.minX)
+                r.origin.y = frame.maxY - (told.frame.maxY - r.minY)
+            }
+            return (r, true)
+        }
+        let name = (Bundle.main.infoDictionary?["CFBundleName"] as? String) ?? "Soras"
+        let w = TextMeasure.width(settingsMenu.title, 13, .regular) + 22
+        let x = 44 + TextMeasure.width(name, 13, .bold) + 22
+        return (NSRect(x: frame.minX + x, y: frame.maxY - barHeight, width: w, height: barHeight), false)
+    }
+    /// The "설정" menu drops open, as when its title is clicked (to show where the settings went)
+    func openSettingsMenu(on screen: NSScreen?) {
+        guard built?.items.contains(where: { $0.submenu === settingsMenu }) == true else { return }
+        if let item = settingsTitleItem()?.0, AXUIElementPerformAction(item, kAXPressAction as CFString) == .success { return }
+        let r = settingsTitle(on: screen).rect
+        settingsMenu.popUp(positioning: nil, at: NSPoint(x: r.minX, y: r.minY - 2), in: nil)
+    }
+
     private func info(_ text: String) -> NSMenuItem {
         let i = NSMenuItem(title: text, action: nil, keyEquivalent: "")
         i.isEnabled = false
@@ -114,6 +173,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private func fill(_ menu: NSMenu) {
         menu.removeAllItems()
         let s = m.state, p = m.pick, l = m.live
+        if menu === settingsMenu {
+            let open = ActionItem(T("Soras 설정 열기…")) { [m] in m.openPlainSettings() }
+            open.keyEquivalent = ","; open.keyEquivalentModifierMask = [.command]
+            menu.addItem(open)
+            menu.addItem(.separator())
+            menu.addItem(ActionItem(T("다이나믹 아일랜드에 설정 표시"), on: false) { [m] in m.setPillSettings(true) })
+            return
+        }
         if menu === appMenu {
             if mode == .phone || mode == .browse || mode == .scrcpy, let back = backToStart {
                 let item = ActionItem(mode == .phone ? T("PC 목록으로") : T("홈 화면으로")) { back() }
@@ -121,6 +188,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 menu.addItem(item)
             }
             menu.addItem(ActionItem(T("연결 시 즉시 실행"), on: autoStart()) { [self] in setAutoStart(!autoStart()) })
+            menu.addItem(.separator())
+            menu.addItem(ActionItem(T("업데이트 확인…")) { UpdateCheck.shared.checkNow() })
+            menu.addItem(ActionItem(T("자동으로 업데이트 확인"), on: UpdateCheck.shared.on) { UpdateCheck.shared.on.toggle() })
             if !CGPreflightScreenCaptureAccess() {
                 // without it the glass behind Selucid's own screens is worked out again and again (GPU)
                 menu.addItem(ActionItem(T("화면 기록 권한 켜기 (GPU 절약)…")) { ScreenGrab.openSettings() })
@@ -134,6 +204,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
                                 action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
             fs.keyEquivalentModifierMask = [.command, .control]
             menu.addItem(fs)
+            menu.addItem(.separator())
+            menu.addItem(ActionItem(T("다이나믹 아일랜드에 설정 표시"), on: m.pillSettings) { [m] in m.setPillSettings(!m.pillSettings) })
             menu.addItem(.separator())
             menu.addItem(ActionItem(T("스트리밍 상태 표시"), on: s.hudOn) { [m] in m.setHud(!m.state.hudOn) })
             let hud = m.hud
@@ -176,6 +248,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 ActionItem(T("원본"), on: p.split == 1) { [m] in m.pickSplit(1) },
                 ActionItem("50%", on: p.split == 2) { [m] in m.pickSplit(2) },
             ]))
+            if s.split != 0 {
+                menu.addItem(ActionItem(T("지금 화면에 다시 맞추기"), enabled: canEdit && !m.splitFits) { [m] in m.refitSplit() })
+            }
             menu.addItem(submenu(T("프레임"), enabled: canEdit, [30, 60, 90, 120].map { f in
                 ActionItem("\(f) FPS", on: p.fps == f) { [m] in m.pickFps(f) }
             }))

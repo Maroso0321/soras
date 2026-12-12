@@ -3335,41 +3335,55 @@ index d0896ef..c4094e4 100644
      SettingsSearchEntry(id: "about/Open Source/Source Code", pane: .about, kind: .row, sectionKey: "Open Source", titleKey: "Source Code", detailKey: nil, keywords: ["GitHub"]),
      SettingsSearchEntry(id: "about/Open Source/Third-Party Licenses", pane: .about, kind: .row, sectionKey: "Open Source", titleKey: "Third-Party Licenses", detailKey: "Third-party licenses detail", keywords: ["Open"]),
 diff --git a/Limelight/macOS/ViewControllers/SettingsSharedControls.swift b/Limelight/macOS/ViewControllers/SettingsSharedControls.swift
-index 1c20438..de2b935 100644
+index 1c20438..338394f 100644
 --- a/Limelight/macOS/ViewControllers/SettingsSharedControls.swift
 +++ b/Limelight/macOS/ViewControllers/SettingsSharedControls.swift
-@@ -524,11 +524,12 @@ struct SettingsPageHero: View {
+@@ -524,11 +524,13 @@ struct SettingsPageHero: View {
  
    var body: some View {
      HStack(alignment: .center, spacing: 12) {
-+      // Selucid: the same plain white as the sidebar's icons (no colour per page)
++      // Selucid: the same plain white as the sidebar's icons (no colour per page); in light mode it is
++      // black (white on the light window could hardly be seen)
        Image(systemName: symbol)
          .font(.system(size: 22, weight: .medium))
 -        .foregroundStyle(tint)
-+        .foregroundStyle(Color.white.opacity(0.88))
++        .foregroundStyle(Color.selucidSign.opacity(0.88))
          .frame(width: 44, height: 44)
 -        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-+        .background(Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
++        .background(Color.selucidSign.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
  
        VStack(alignment: .leading, spacing: 3) {
          Text(LocalizedStringKey(title))
+@@ -639,3 +641,11 @@ struct SettingsDecimalRow: View {
+     }
+   }
+ }
++
++// Selucid: the colour of the settings' signs (a pane's symbol at its top and in the sidebar): white on the
++// dark window, black on the light one
++extension Color {
++  static let selucidSign = Color(nsColor: NSColor(name: nil) { appearance in
++    appearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua ? .black : .white
++  })
++}
 diff --git a/Limelight/macOS/ViewControllers/SettingsView.swift b/Limelight/macOS/ViewControllers/SettingsView.swift
-index 09114c7..10efb97 100644
+index 09114c7..85ec174 100644
 --- a/Limelight/macOS/ViewControllers/SettingsView.swift
 +++ b/Limelight/macOS/ViewControllers/SettingsView.swift
-@@ -88,7 +88,10 @@ enum SettingsPaneType: Int, CaseIterable, Hashable {
+@@ -88,7 +88,11 @@ enum SettingsPaneType: Int, CaseIterable, Hashable {
      }
    }
  
 -  var color: Color {
 +  // Selucid: its screens have no colours of their own; every pane's sign is the same quiet white
-+  var color: Color { Color.white.opacity(0.82) }
++  // (black in light mode: Color.selucidSign)
++  var color: Color { Color.selucidSign.opacity(0.82) }
 +
 +  var originalColor: Color {
      switch self {
      case .stream: return .cyan
      case .display: return .orange
-@@ -214,7 +217,6 @@ enum SettingsSearchIndex {
+@@ -214,7 +218,6 @@ enum SettingsSearchIndex {
      "Host Files": ["file mapping", "文件映射", "主机文件"],
      "Input Diagnostics": ["mapping", "诊断"],
      "Recording Detail": ["log", "debug", "日志", "调试"],
@@ -3377,7 +3391,7 @@ index 09114c7..10efb97 100644
      "Moonlight macOS Enhanced": ["版本"],
    ]
  }
-@@ -222,6 +224,7 @@ enum SettingsSearchIndex {
+@@ -222,6 +225,7 @@ enum SettingsSearchIndex {
  struct SettingsView: View {
    @StateObject private var settingsModel = SettingsModel()
    @ObservedObject private var languageManager = LanguageManager.shared
@@ -3385,7 +3399,7 @@ index 09114c7..10efb97 100644
    @AppStorage("selected-settings-pane") private var selectedPane: SettingsPaneType = .stream
    let hostId: String?
    @State private var selectedInitialHost = false
-@@ -234,13 +237,13 @@ struct SettingsView: View {
+@@ -234,13 +238,13 @@ struct SettingsView: View {
      settingsRoot
      // Default-style buttons become controller focus targets.
      .controllerButtonStyle(.automatic)
@@ -3404,7 +3418,7 @@ index 09114c7..10efb97 100644
        // SettingsWindowObjCBridge.prepareSettingsWindowForShowing, not from when it was made.
        guard !selectedInitialHost else { return }
        selectedInitialHost = true
-@@ -249,42 +252,34 @@ struct SettingsView: View {
+@@ -249,42 +253,34 @@ struct SettingsView: View {
      }
    }
  
@@ -3471,7 +3485,7 @@ index 09114c7..10efb97 100644
    }
  }
  
-@@ -315,8 +310,16 @@ private struct SettingsSidebar: View {
+@@ -315,8 +311,16 @@ private struct SettingsSidebar: View {
      VStack(alignment: .leading, spacing: 0) {
        SettingsProfilePicker(settingsModel: settingsModel)
          .padding(.horizontal, 14)
@@ -3488,7 +3502,7 @@ index 09114c7..10efb97 100644
        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
          List(selection: Binding<SettingsPaneType?>(
            get: { selection },
-@@ -327,8 +330,7 @@ private struct SettingsSidebar: View {
+@@ -327,8 +331,7 @@ private struct SettingsSidebar: View {
            SettingsSidebarCategory(titleKey: "Application", panes: panes(in: "Application"), selection: $selection)
          }
          .listStyle(.sidebar)
@@ -3498,7 +3512,7 @@ index 09114c7..10efb97 100644
        } else {
          List {
            if searchResults.isEmpty {
-@@ -363,11 +365,9 @@ private struct SettingsSidebar: View {
+@@ -363,11 +366,9 @@ private struct SettingsSidebar: View {
            }
          }
          .listStyle(.sidebar)
@@ -3511,7 +3525,7 @@ index 09114c7..10efb97 100644
    }
  }
  
-@@ -577,6 +577,9 @@ private struct SettingsPaneHost: NSViewRepresentable {
+@@ -577,6 +578,9 @@ private struct SettingsPaneHost: NSViewRepresentable {
        let host = NSHostingView(rootView: SettingsPaneRoot(pane: pane, settingsModel: model))
        // The page fills the column; it has no say in the size of the window.
        if #available(macOS 13.0, *) { host.sizingOptions = [] }
@@ -3521,7 +3535,7 @@ index 09114c7..10efb97 100644
        return host
      }
      SettingsPaneContainerView.current = view
-@@ -603,8 +606,9 @@ private struct SettingsPaneRoot: View {
+@@ -603,8 +607,9 @@ private struct SettingsPaneRoot: View {
        .environmentObject(settingsModel)
        // Default-style buttons become controller focus targets.
        .controllerButtonStyle(.automatic)
@@ -3533,7 +3547,7 @@ index 09114c7..10efb97 100644
    }
  }
  
-@@ -742,18 +746,3 @@ private struct SettingsProfilePicker: View {
+@@ -742,18 +747,3 @@ private struct SettingsProfilePicker: View {
    }
  }
  

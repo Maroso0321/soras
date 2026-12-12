@@ -90,6 +90,7 @@ extension Color {
 
 struct LauncherView: View {
     @ObservedObject var m: LauncherModel
+    @ObservedObject private var update = UpdateCheck.shared
     /// Close / minimize, from the window's own three buttons (drawn here, like the video window's)
     var windowAction: (WindowAction) -> Void = { _ in }
     @State private var shown = false
@@ -267,6 +268,10 @@ struct LauncherView: View {
                 } else if !m.notice.isEmpty {
                     Text(m.notice).font(.system(size: 11.5)).foregroundStyle(Color.ink.opacity(0.7))
                         .padding(.bottom, 14)
+                } else if update.macNewer || update.phoneOlder {
+                    UpdateLine(u: update).padding(.bottom, 10)
+                        .opacity(shown && !m.leaving ? 1 : 0)
+                        .transition(.opacity)
                 }
             }
             // the size it always has (taller with the connection strip); from the top, in the middle while
@@ -1058,5 +1063,141 @@ final class PhoneWatch {
             p.waitUntilExit()
             if !out.contains("No activities found") && !out.contains("aborted") { return }
         }
+    }
+}
+
+// MARK: - Update check
+
+/// "업데이트 확인": the newest Soras on GitHub (at most once a day), and the version of the Soras app on the
+/// phone adb sees, each against this Mac app's. Only says so (the first screen, the menu); installs nothing.
+/// It asks GitHub's public API with nothing about the user (no account, no device).
+final class UpdateCheck: ObservableObject {
+    static let shared = UpdateCheck()
+    static let api = URL(string: "https://api.github.com/repos/Maroso0321/soras/releases/latest")!
+
+    /// The user's switch (menu: "자동으로 업데이트 확인"), on unless turned off
+    @Published var on = UserDefaults.standard.object(forKey: "updateCheck") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(on, forKey: "updateCheck")
+            if on && !oldValue { check(force: false) }
+        }
+    }
+    /// The newest release's version ("1.0.2", without the v); "" = not known yet
+    @Published private(set) var latest = UserDefaults.standard.string(forKey: "updateLatest") ?? ""
+    /// The phone app's versionCode (58 = 1.0.0, 59 = 1.0.1, …); 0 = no phone, or not known
+    @Published private(set) var phoneApp = 0
+    /// The phone app's versionCode that goes with this Mac app (build.sh writes it from artemis/app/build.gradle)
+    static var phoneMine: Int { (Bundle.main.infoDictionary?["SorasPhoneVersionCode"] as? String).flatMap(Int.init) ?? 0 }
+
+    /// This Mac app's version
+    static var mine: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0" }
+    /// A newer Mac app is out
+    var macNewer: Bool { on && Self.newer(latest, than: Self.mine) }
+    /// The phone's app is older than this Mac app (they change together: codecs, settings, messages)
+    var phoneOlder: Bool { on && phoneApp > 0 && phoneApp < Self.phoneMine }
+
+    static func parts(_ v: String) -> [Int] {
+        v.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")).split(separator: ".")
+            .map { Int($0.prefix { $0.isNumber }) ?? 0 }
+    }
+    /// a > b, by numbers ("1.0.10" > "1.0.9"); false if either is not known
+    static func newer(_ a: String, than b: String) -> Bool {
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    /// Asks GitHub; by itself only when a day has passed since the last answer. done(ok) on the main thread.
+    func check(force: Bool, done: ((Bool) -> Void)? = nil) {
+        guard on || force else { return }
+        let now = Date().timeIntervalSince1970
+        guard force || now - UserDefaults.standard.double(forKey: "updateCheckedAt") > 20 * 3600 else { return }
+        var r = URLRequest(url: Self.api, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        r.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        r.setValue("Soras", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: r) { data, _, _ in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let tag = (json?["tag_name"] as? String).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "vV ")) }
+            DispatchQueue.main.async {
+                if let tag, !tag.isEmpty {
+                    self.latest = tag
+                    UserDefaults.standard.set(tag, forKey: "updateLatest")
+                    UserDefaults.standard.set(now, forKey: "updateCheckedAt")
+                }
+                done?(tag?.isEmpty == false)
+            }
+        }.resume()
+    }
+
+    private var askedSerial = ""
+    /// The phone adb sees now ("" = none): reads its Soras app's version once
+    func readPhone(serial: String) {
+        guard serial != askedSerial else { return }
+        askedSerial = serial
+        guard !serial.isEmpty else { phoneApp = 0; return }
+        DispatchQueue.global().async {
+            // (the version code: asked in a moment. The version name is only in "dumpsys package", which takes ~9 s)
+            let r = Adb.run(["-s", serial, "shell", "cmd", "package", "list", "packages", "--show-versioncode", "app.selenite"], timeout: 8)
+            let line = r.out.components(separatedBy: "\n").first { $0.hasPrefix("package:app.selenite ") } ?? ""
+            let code = line.components(separatedBy: "versionCode:").last.flatMap { Int($0.prefix { $0.isNumber }) } ?? 0
+            DispatchQueue.main.async { if self.askedSerial == serial { self.phoneApp = code } }
+        }
+    }
+    /// Read the phone's version again next time (it may have been updated meanwhile)
+    func forgetPhone() { askedSerial = "" }
+
+    /// "업데이트 확인…" from the menu: asks at once and says what it found
+    func checkNow() {
+        check(force: true) { ok in
+            let a = NSAlert()
+            if !ok {
+                a.messageText = T("업데이트를 확인하지 못했습니다")
+                a.informativeText = T("인터넷 연결을 확인해 주세요.")
+            } else if Self.newer(self.latest, than: Self.mine) {
+                a.messageText = String(format: T("새 버전이 있습니다 (%@)"), self.latest)
+                a.informativeText = String(format: T("지금 버전은 %@입니다. Mac 앱과 휴대폰 앱을 함께 업데이트해 주세요."), Self.mine)
+                a.addButton(withTitle: T("받기"))
+                a.addButton(withTitle: T("나중에"))
+            } else {
+                a.messageText = T("최신 버전입니다")
+                a.informativeText = "Soras " + Self.mine
+            }
+            if a.runModal() == .alertFirstButtonReturn, ok, Self.newer(self.latest, than: Self.mine) {
+                NSWorkspace.shared.open(SorasLinks.android)
+            }
+        }
+    }
+}
+
+/// At the foot of the first screen: a newer Soras, or a phone app older than this Mac app. Opens the release page.
+private struct UpdateLine: View {
+    @ObservedObject var u: UpdateCheck
+    @State private var hover = false
+    var body: some View {
+        Button { NSWorkspace.shared.open(SorasLinks.android) } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "arrow.down.circle.fill").font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(text).lineLimit(1)
+                Text(T("받기")).fontWeight(.semibold).foregroundStyle(Color.accentColor)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 14).frame(height: 30)
+            .selGlass(.regular.interactive(), in: .capsule)
+            .scaleEffect(hover ? 1.03 : 1)
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: hover)
+        .accessibilityLabel(text)
+    }
+    private var text: String {
+        if u.macNewer && u.phoneOlder { return String(format: T("새 버전이 있습니다 (%@). 휴대폰 앱도 함께 업데이트해 주세요."), u.latest) }
+        if u.macNewer { return String(format: T("새 버전이 있습니다 (%@)"), u.latest) }
+        return String(format: T("휴대폰 앱도 업데이트해 주세요 (%@)"), UpdateCheck.mine)
     }
 }

@@ -82,6 +82,14 @@ final class PhoneBrowseModel: ObservableObject {
     var gearFrame = CGRect.zero
     /// The window is turning into the picture: what is on it goes, the start button flies up into the pill
     @Published var launching = false
+    /// While a session is being fetched (the window is glass with the pill on it): the bar of glass along
+    /// its top is there. It slides up and away when the picture comes.
+    @Published var loadingBar = false
+    /// It comes down from the top / slides up and away
+    func showLoadingBar(_ on: Bool) {
+        guard on != loadingBar else { return }
+        withAnimation(on ? .easeOut(duration: 0.45 * SLOW) : .easeIn(duration: 0.32 * SLOW)) { loadingBar = on }
+    }
     /// Size of the picture window's pill, which the start button turns into
     var pillSize = CGSize(width: 340, height: 38)
     /// Opened by "start by itself" with "straight to the stream": the main app starts as soon as it can
@@ -495,6 +503,27 @@ enum BrowseColors {
 
 // MARK: - Views
 
+/// The bar of glass along the top of the window while a session is being fetched: the same as the stream
+/// window's own title bar (solid at the very top, thinning out downwards), so the picture's window is
+/// already half there. Nothing is on it and it takes no clicks.
+struct BrowseLoadingBar: View {
+    var body: some View {
+        let solid: CGFloat = 30, height: CGFloat = 64
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .glassEffect(.regular, in: .rect)
+            .mask(LinearGradient(stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black.opacity(0.85), location: solid / height * 0.7),
+                .init(color: .clear, location: 1),
+            ], startPoint: .top, endPoint: .bottom))
+            .clipShape(UnevenRoundedRectangle(topLeadingRadius: GlassStage.radius, topTrailingRadius: GlassStage.radius, style: .continuous))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 struct PhoneBrowseView: View {
     @ObservedObject var m: PhoneBrowseModel
     @ObservedObject var settings: ChromeModel
@@ -537,6 +566,9 @@ struct PhoneBrowseView: View {
                 .transition(.opacity.animation(.easeInOut(duration: 0.4 * SLOW)))
                 // (under the settings: not there for the keyboard or VoiceOver either)
                 .accessibilityHidden(settingsShown)
+            }
+            if m.launching && m.loadingBar {
+                BrowseLoadingBar().transition(.move(edge: .top).combined(with: .opacity))
             }
             if m.launching {
                 BrowseGhostPill()

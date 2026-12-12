@@ -19,7 +19,7 @@ import SwiftUI
 
 enum ChromePanel { case stats, sound, stream, settings }
 /// What the control block shows: the pill (with or without a panel under it), or a page that slid in over it
-enum ChromePage: Equatable { case root, graph(GraphKind), hud, mouse, mouseAdvanced, power }
+enum ChromePage: Equatable { case root, graph(GraphKind), hud, mouse, mouseAdvanced, clipboard, power }
 /// How one page gives way to the next: sliding forward / back, or just fading
 enum PageMove { case fade, push, pop }
 
@@ -278,10 +278,56 @@ final class ChromeModel: ObservableObject {
 
     // where the controls are, in the hosting view's coordinates (origin top-left); set by SwiftUI
     var blockFrame = CGRect.zero, barFrame = CGRect.zero
+    /// The green button of the bar (its menu for placing the window comes up when the pointer rests on it)
+    var greenFrame = CGRect.zero
 
     /// (SL_ACT_* type, a, b, c, d, e, f): every change goes through the host's rules
     var request: (Int, Int, Int, Int, Int, Int, Float) -> Void = { _, _, _, _, _, _, _ in }
     var windowAction: (WindowAction) -> Void = { _ in }
+    /// The green button's menu: the window goes to that part of the screen
+    var windowTile: (WindowTile) -> Void = { _ in }
+    /// The settings are on the pill (the control centre, the gear) / off it: the pill keeps only the status,
+    /// the sound, full screen and the way out, and the settings are in a window of their own, opened from the
+    /// menu bar's "설정" menu (settings.swift: PlainSettings)
+    @Published private(set) var pillSettings = UserDefaults.standard.object(forKey: "pillSettings") as? Bool ?? true
+    /// The two buttons of the settings as they are drawn on the pill. The same as pillSettings, but for the
+    /// moment they are on their way to the menu bar or back from it (main.swift: moveSettings)
+    @Published var pillIcons = UserDefaults.standard.object(forKey: "pillSettings") as? Bool ?? true
+    /// Where those two buttons are (as blockFrame: in the picture view, from its top left)
+    var iconsFrame = CGRect.zero
+    /// They are on their way: the pill stays as it is until they have arrived
+    @Published var settingsMoving = false
+    var pillSettingsChanged: (Bool) -> Void = { _ in }
+    /// Shows the move (the buttons fly to the menu bar's "설정", or come back from it). False: it cannot be
+    /// shown now (no picture window to be seen, "동작 줄이기"), and the change is made at once.
+    var pillSettingsMove: (Bool) -> Bool = { _ in false }
+    var openPlainSettings: () -> Void = {}
+    func setPillSettings(_ on: Bool) {
+        guard on != pillSettings, !settingsMoving else { return }
+        UserDefaults.standard.set(on, forKey: "pillSettings")
+        if pillSettingsMove(on) { return }
+        // (what is open under the pill closes first: none of it has a button any more)
+        if !on, open != nil || (page != .root && page != .power) {
+            var t = Transaction(); t.disablesAnimations = true
+            withTransaction(t) { open = nil; page = .root }
+        }
+        withAnimation(ChromeModel.spring) { pillSettings = on; pillIcons = on }
+        pillSettingsChanged(on)
+    }
+    /// (for the move: the settings are off the pill or on it from now, with nothing shown yet)
+    func settlePillSettings(_ on: Bool) {
+        pillSettings = on
+        pillSettingsChanged(on)
+    }
+    func showIcons(_ on: Bool) { withAnimation(ChromeModel.wobble) { pillIcons = on } }
+    /// The spring of the pill as the two buttons leave it or come back: it wobbles a little as it settles
+    static let wobble = Animation.spring(response: 0.46 * SLOW, dampingFraction: 0.52)
+
+    /// How much of the window's height is left for what hangs under `top` points of controls
+    /// (the pill, or a page's top row), with a little kept free at the bottom
+    func room(under top: CGFloat) -> CGFloat { max(viewSize.height - topInset - 6 - top - 12, 120) }
+    /// How wide a page may be: the window's width, less a little on both sides
+    var pageRoom: CGFloat { max(viewSize.width - 28, 340) }
 
     /// Parts of the chrome that take clicks right now
     var interactiveRects: [CGRect] {
@@ -411,6 +457,23 @@ final class ChromeModel: ObservableObject {
         request(5, pick.w, pick.h, pick.fps, pick.kbps, pick.split, 0)
     }
 
+    /// Split screen is on and the picture has the size of half of the screen the window is on now (it has
+    /// not, when the stream was started on another screen: a monitor plugged in or taken off since)
+    var splitFits: Bool {
+        guard state.haveConfig, state.split != 0, state.splitWidth > 0, state.splitHeight > 0 else { return true }
+        var w = state.splitWidth, h = state.splitHeight
+        if state.split == 2 { w = ChromeModel.half(w); h = ChromeModel.half(h) }
+        return abs(w - state.width) <= 2 && abs(h - state.height) <= 2
+    }
+    /// "지금 화면에 다시 맞추기": the stream starts again at the size of half of this screen (the host
+    /// decides that size itself for a split picture), with the usual bitrate of that size
+    func refitSplit() {
+        guard canEdit, state.split != 0, !splitFits else { return }
+        var w = state.splitWidth, h = state.splitHeight
+        if state.split == 2 { w = ChromeModel.half(w); h = ChromeModel.half(h) }
+        request(5, w, h, state.fps, ChromeModel.defaultBitrateKbps(w, h, state.fps), state.split, 0)
+    }
+
     // MARK: instant settings
 
     func setHud(_ on: Bool) { request(2, on ? 1 : 0, 0, 0, 0, 0, 0) }
@@ -517,6 +580,8 @@ extension ChromeModel {
     /// Slide to a page (a graph opened large, the status display's settings, the power menu), or back
     func go(_ p: ChromePage) {
         guard p != page else { return }
+        // (the settings' pages are not on the pill: their window comes up instead)
+        if !pillSettings, p != .root, p != .power { openPlainSettings(); return }
         leavingSettings {
             let back = p == .root || (self.page == .mouseAdvanced && p == .mouse)
             self.change(back ? .pop : .push) { self.page = p; self.settleSettings() }
@@ -524,6 +589,7 @@ extension ChromeModel {
     }
     /// Menu bar: bring the pill out with that panel open
     func reveal(_ p: ChromePanel) {
+        if !pillSettings { openPlainSettings(); return }
         if !pillShown { withAnimation(ChromeModel.spring) { pillShown = true } }
         guard open != p || page != .root else { return }
         leavingSettings {
@@ -544,7 +610,7 @@ extension ChromeModel {
         withAnimation(ChromeModel.spring) { soundOpen.toggle() }
     }
     /// Something is open that stays until it is closed by hand
-    var expanded: Bool { open != nil || soundOpen || page != .root }
+    var expanded: Bool { open != nil || soundOpen || page != .root || settingsMoving }
     /// Shown as one piece (a page slid in, or the phone app's settings) instead of the pill and pieces under it
     var onePiece: Bool { page != .root || open == .settings }
 
@@ -801,7 +867,7 @@ struct TitleBarView: View {
                     ], startPoint: .top, endPoint: .bottom))
                     .allowsHitTesting(false)
                 HStack(spacing: 12) {
-                    TrafficLights(windowed: m.windowed) { m.windowAction($0) }
+                    TrafficLights(windowed: m.windowed, green: { m.greenFrame = $0 }) { m.windowAction($0) }
                     NameChip()
                     Spacer(minLength: 0)
                 }
@@ -824,6 +890,10 @@ struct TrafficLights: View {
     var windowed = true
     /// The window can go full screen at all (the first screen cannot)
     var canFullscreen = true
+    /// With the pointer resting on the green button, a menu for placing the window comes up
+    /// ("왼쪽 절반", "채우기" …), as macOS has on its own green button (`TileMenu`)
+    /// Told where the green button is (in the "chrome" space), for its menu
+    var green: ((CGRect) -> Void)? = nil
     var action: (WindowAction) -> Void
     @State private var near = false
     var body: some View {
@@ -855,7 +925,48 @@ struct TrafficLights: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("chrome")) } action: { if action == .fullscreen { green?($0) } }
         .glassEffect(.regular.interactive(enabled), in: .circle)
+    }
+}
+
+/// Where the window can be put from the green button's menu
+enum WindowTile: Int { case left, right, top, bottom, fill, center, fullScreen }
+
+/// The green button here is drawn by the app, so macOS's menu for placing a window (the one that comes
+/// up with the pointer on a window's green button: "화면 왼쪽에 채우기", "채우기" …) had nowhere to come from.
+/// (The window's own green button, laid unseen over the drawn one, does not notice the pointer.) So the
+/// same choices are in a menu of the app's own, which comes up when the pointer rests on the green button
+/// (`ChromeController.pointer`: SwiftUI is not told that the pointer is on a button this near the window's top).
+enum TileMenu {
+    private final class Target: NSObject {
+        var pick: (WindowTile) -> Void = { _ in }
+        @objc func picked(_ item: NSMenuItem) { if let t = WindowTile(rawValue: item.tag) { pick(t) } }
+    }
+    /// at: where the menu's top left corner goes, in `v`
+    static func pop(in v: NSView, at: NSPoint, pick: @escaping (WindowTile) -> Void) {
+        guard v.window != nil else { return }
+        let target = Target()
+        target.pick = pick
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ tile: WindowTile, _ title: String, _ symbol: String) {
+            let item = NSMenuItem(title: title, action: #selector(Target.picked(_:)), keyEquivalent: "")
+            item.target = target
+            item.tag = tile.rawValue
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            menu.addItem(item)
+        }
+        add(.left, T("왼쪽 절반"), "rectangle.lefthalf.filled")
+        add(.right, T("오른쪽 절반"), "rectangle.righthalf.filled")
+        add(.top, T("위쪽 절반"), "rectangle.tophalf.filled")
+        add(.bottom, T("아래쪽 절반"), "rectangle.bottomhalf.filled")
+        menu.addItem(.separator())
+        add(.fill, T("채우기"), "rectangle.inset.filled")
+        add(.center, T("가운데"), "rectangle.center.inset.filled")
+        menu.addItem(.separator())
+        add(.fullScreen, T("전체 화면"), "arrow.up.left.and.arrow.down.right")
+        menu.popUp(positioning: nil, at: at, in: v)
     }
 }
 
@@ -961,6 +1072,8 @@ struct NoticeView: View {
 struct ControlStack: View {
     @ObservedObject var m: ChromeModel
     var ns: Namespace.ID
+    /// How tall the pieces under the pill are (until they have been seen: about)
+    @State private var natural: [ChromePanel: CGFloat] = [.stats: 250, .stream: 470]
     var body: some View {
         VStack(spacing: ControlStack.gap) {
             // always the same piece: the pill, or what it grows into (so its size and shape spring from one to the other)
@@ -973,18 +1086,92 @@ struct ControlStack: View {
                         .glassEffect(.regular, in: .capsule)
                         .glassEffectID("sound", in: ns)
                 }
-                switch m.open {
-                case .stats: StatsBlocks(m: m, history: m.history, ns: ns)
-                case .stream: StreamBlocks(m: m, ns: ns)
-                default: EmptyView()
+                if let open = m.open, open == .stats || open == .stream {
+                    // what the window has left under the pill (and the volume row). The pieces are never cut
+                    // off by a small window: if they are taller than that, they scroll under the pill.
+                    let room = m.room(under: 40 + ControlStack.gap + (m.soundOpen ? 50 + ControlStack.gap : 0))
+                    if (natural[open] ?? 0) > room + 1 {
+                        // (glass is not cut off by what it scrolls in: here the pieces are plain, on one
+                        // piece of glass that is as tall as the window allows)
+                        ScrollView(.vertical) { pieces(open).environment(\.flatPieces, true) }
+                            .frame(width: m.pillWidth, height: room)
+                            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                            .glassEffect(.regular, in: .rect(cornerRadius: 22))
+                            .glassEffectID("scrolled", in: ns)
+                    } else {
+                        pieces(open)
+                    }
                 }
             }
         }
         .fixedSize()
     }
+    @ViewBuilder private func pieces(_ open: ChromePanel) -> some View {
+        Group {
+            if open == .stats { StatsBlocks(m: m, history: m.history, ns: ns) } else { StreamBlocks(m: m, ns: ns) }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+            if abs((natural[open] ?? 0) - h) > 0.5 { natural[open] = h }
+        }
+    }
     static let gap: CGFloat = 8
     /// The pieces need at least this much room
     static let piecesMin: CGFloat = 340
+}
+
+/// The pieces under the pill are in a scrolling piece of glass (a small window): they are plain, not glass
+private struct FlatPiecesKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var flatPieces: Bool {
+        get { self[FlatPiecesKey.self] }
+        set { self[FlatPiecesKey.self] = newValue }
+    }
+}
+/// Glass for a piece under the pill; a plain fill where glass cannot be (`flatPieces`)
+struct PieceGlass<S: Shape>: ViewModifier {
+    @Environment(\.flatPieces) private var flat
+    var shape: S
+    var interactive = false
+    func body(content: Content) -> some View {
+        if flat {
+            content.background(shape.fill(Color.ink.opacity(0.09)))
+        } else {
+            content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+        }
+    }
+}
+extension View {
+    func pieceGlass<S: Shape>(_ shape: S, interactive: Bool = false) -> some View {
+        modifier(PieceGlass(shape: shape, interactive: interactive))
+    }
+    /// The "저장 후 적용" button: glass, or plain where glass cannot be
+    @ViewBuilder func applyButton(_ flat: Bool) -> some View {
+        if flat { buttonStyle(.borderedProminent) } else { buttonStyle(.glassProminent) }
+    }
+}
+
+/// What is under a page's top row: as tall as it needs, but no taller than the window has room for.
+/// Then it scrolls (so a small window never cuts a page off).
+struct FitScroll<Content: View>: View {
+    var room: CGFloat
+    @State private var height: CGFloat
+    private let content: () -> Content
+    /// about: how tall it will be, more or less (until it has been measured)
+    init(room: CGFloat, about: CGFloat, @ViewBuilder content: @escaping () -> Content) {
+        self.room = room
+        _height = State(initialValue: about)
+        self.content = content
+    }
+    var body: some View {
+        ScrollView(.vertical) {
+            content().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                withAnimation(ChromeModel.spring) { height = h }
+            }
+        }
+        .scrollIndicators(height > room + 1 ? .automatic : .never)
+        .scrollDisabled(height <= room + 1)
+        .frame(height: min(height, room))
+    }
 }
 
 /// A group of controls on its own piece of glass
@@ -997,7 +1184,7 @@ struct GlassBlock<Content: View>: View {
         content()
             .padding(padding)
             .frame(width: width, alignment: .leading)
-            .glassEffect(.regular, in: .rect(cornerRadius: radius))
+            .pieceGlass(.rect(cornerRadius: radius))
     }
 }
 
@@ -1015,6 +1202,7 @@ struct ControlBlock: View {
             case .hud: HudPage(m: m).transition(slide)
             case .mouse: MousePage(m: m).transition(slide)
             case .mouseAdvanced: MouseAdvancedPage(m: m).transition(slide)
+            case .clipboard: ClipboardPage(m: m).transition(slide)
             case .power: PowerPage(m: m).transition(slide)
             }
         }
@@ -1113,9 +1301,11 @@ struct PillRow: View {
     var body: some View {
         let muted = m.state.muted
         HStack(spacing: 2) {
+            // (with the settings off the pill, the status is only read: nothing opens under it)
             PillButton(active: m.open == .stats) { m.toggle(.stats) } label: {
                 PillStatus(dot: m.dotColor, text: m.summary, widest: m.summaryWidest)
             }
+            .allowsHitTesting(m.pillSettings)
             // a click switches the sound off / on at once; with the pointer on it the same piece grows
             // a little to the right and a small arrow appears in it, which opens the volume row
             HStack(spacing: 0) {
@@ -1161,11 +1351,21 @@ struct PillRow: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .help(m.windowed ? T("전체 화면") : T("창으로 보기")).accessibilityLabel(m.windowed ? T("전체 화면") : T("창으로 보기"))
-            PillButton(active: m.open == .stream) { m.toggle(.stream) } label: {
-                Image(systemName: "switch.2").font(.system(size: 13, weight: .medium))
+            if m.pillIcons {
+                // (one group: the two leave for the menu bar together, and come back together)
+                HStack(spacing: 2) {
+                    PillButton(active: m.open == .stream) { m.toggle(.stream) } label: {
+                        Image(systemName: "switch.2").font(.system(size: 13, weight: .medium))
+                    }
+                    .help(T("화면 · 스트림 설정")).accessibilityLabel(T("화면 · 스트림 설정"))
+                    GearButton(m: m, p: m.phone)
+                }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("chrome")) } action: { m.iconsFrame = $0 }
+                .allowsHitTesting(m.pillSettings)
+                // out: they slip up and away (a drop of glass takes them on from there); in: they grow in place
+                .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.3)),
+                                        removal: .opacity.combined(with: .scale(scale: 0.3)).combined(with: .offset(y: -14))))
             }
-            .help(T("화면 · 스트림 설정")).accessibilityLabel(T("화면 · 스트림 설정"))
-            GearButton(m: m, p: m.phone)
             if !inlineVolume {
                 PillButton { m.askEnd() } label: {
                     Image(systemName: "power").font(.system(size: 13, weight: .semibold))
@@ -1190,6 +1390,8 @@ struct PillRow: View {
 /// The pill at the top of the one piece, and the phone app's settings under it
 struct RootPage: View {
     @ObservedObject var m: ChromeModel
+    /// How wide the pill is with the phone settings up (the volume bar is in it then)
+    @State private var settingsPill: CGFloat = 0
     var body: some View {
         let settings = m.open == .settings
         // with pieces under it the pill is at least as wide as they need; they are then exactly as wide as the pill
@@ -1197,7 +1399,10 @@ struct RootPage: View {
         // with the phone settings up the top row is as wide as they are, the pill in its middle and
         // the power button, already opened, at its right
         let top = SettingsPanel.width(m, m.phone) ?? 760
-        let labels = top >= 1180
+        // their names beside the icons only where the row has the room for both sets and the pill between
+        // them (in English and German the names are long, and the row ran out of the window)
+        let names = [T("돌아가기"), T("세션 종료"), T("PC 목록")].reduce(CGFloat(0)) { $0 + TextMeasure.width($1, 12, .medium) + 16 + 6 + 24 } + 12
+        let labels = top >= 1180 && top - 20 >= (settingsPill > 0 ? settingsPill : m.pillWidth + 360) + 2 * (names + 10)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 // the way out sits beside the pill, never on it; the same room is kept empty on the left,
@@ -1210,6 +1415,7 @@ struct RootPage: View {
                     .frame(minWidth: !settings && pieces ? ControlStack.piecesMin : nil)
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
                         if !settings, abs(m.pillWidth - w) > 0.5 { m.pillWidth = w }
+                        if settings, m.page == .root, abs(settingsPill - w) > 0.5 { settingsPill = w }
                     }
                     .fixedSize()
                 if settings {
@@ -1380,6 +1586,8 @@ struct HudPage: View {
     @ObservedObject var m: ChromeModel
     var body: some View {
         let on = m.state.hudOn
+        // (as wide as its two rows of choices need in the language in use, but never wider than the window)
+        let width = on ? min(HudSettings.width + 32, m.pageRoom) : max(m.pillWidth, 300)
         // switched on, its settings run down under the title (the piece grows); off, only the title row
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -1393,11 +1601,13 @@ struct HudPage: View {
             .padding(.leading, 8).padding(.trailing, 14)
             .frame(height: 44)
             if on {
-                HudSettings(m: m).padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 16)
-                    .transition(.opacity)
+                FitScroll(room: m.room(under: 44), about: 380) {
+                    HudSettings(m: m, width: width - 32).padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 16)
+                }
+                .transition(.opacity)
             }
         }
-        .frame(width: on ? HudSettings.width + 32 : max(m.pillWidth, 300))
+        .frame(width: width)
         .fixedSize()
     }
 }
@@ -1629,7 +1839,7 @@ struct StatsBlocks: View {
                 ForEach([GraphKind.fps, .mbps], id: \.self) { kind in
                     GraphTile(kind: kind, values: history.values(kind, last: 120), block: true) { m.go(.graph(kind)) }
                         .frame(width: (width - ControlStack.gap) / 2)
-                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
+                        .pieceGlass(.rect(cornerRadius: 22), interactive: true)
                         .glassEffectID(kind == .fps ? "graph-fps" : "graph-mbps", in: ns)
                 }
             }
@@ -1641,6 +1851,7 @@ struct StatsBlocks: View {
 /// the bitrate, and the button that applies them
 struct StreamBlocks: View {
     @ObservedObject var m: ChromeModel
+    @Environment(\.flatPieces) private var flat
     @ObservedObject private var mouse = MouseAuto.shared
     @ObservedObject private var clip = ClipboardShare.shared
     var ns: Namespace.ID
@@ -1667,7 +1878,8 @@ struct StreamBlocks: View {
                     .disabled(!newer)
                     .help(T("포인터가 화면 위로 들어오면 PC를 조작하고, 가장자리 밖으로 나가면 Mac으로 돌아옵니다"))
                     .glassEffectID("stream-mouse", in: ns)
-                ControlTile(width: half, symbol: "doc.on.clipboard", title: T("클립보드 공유"), on: clip.on && newer) { clip.on.toggle() }
+                ControlTile(width: half, symbol: "doc.on.clipboard", title: T("클립보드 공유"), on: clip.on && newer,
+                            detail: { m.go(.clipboard) }) { clip.on.toggle() }
                     .disabled(!newer)
                     .help(T("Mac에서 복사한 글을 PC에 붙여 넣고, PC에서 복사한 글을 Mac에 붙여 넣을 수 있습니다 (글만)"))
                     .glassEffectID("stream-clip", in: ns)
@@ -1676,9 +1888,22 @@ struct StreamBlocks: View {
                 VStack(alignment: .leading, spacing: 13) {
                     row(T("해상도")) {
                         if !s.haveConfig {
-                            Text(T("스마트폰 설정을 기다리는 중")).foregroundStyle(.secondary)
+                            Text(T("스마트폰 설정을 기다리는 중")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         } else if p.split != 0 {
-                            Text(T("화면 분할이 활성화되어 있습니다.")).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text(T("화면 분할이 활성화되어 있습니다.")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                                if s.split != 0 {
+                                    SoftButton { m.refitSplit() } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "arrow.triangle.2.circlepath").font(.system(size: 10, weight: .bold))
+                                            Text(T("지금 화면에 다시 맞추기")).font(.system(size: 12, weight: .medium))
+                                        }
+                                        .padding(.horizontal, 11).frame(height: 24)
+                                    }
+                                    .disabled(!canEdit || m.splitFits)
+                                    .help(m.splitFits ? T("이미 지금 화면에 맞습니다.") : T("창이 있는 화면에 맞는 해상도로 스트림을 다시 시작합니다."))
+                                }
+                            }
                         } else {
                             Picker("", selection: Binding(get: { "\(p.w)x\(p.h)" }, set: { id in
                                 if let o = m.resOptions.first(where: { $0.id == id }) { m.pickResolution(o.w, o.h) }
@@ -1692,18 +1917,16 @@ struct StreamBlocks: View {
                     row(T("화면 분할")) {
                         Toggle("", isOn: Binding(get: { p.split != 0 }, set: { m.pickSplit($0 ? p.splitChoice : 0) }))
                             .toggleStyle(.switch).labelsHidden().disabled(!splitOk)
-                        Picker("", selection: Binding(get: { p.splitChoice }, set: { m.pickSplit($0) })) {
-                            Text(T("원본")).tag(1); Text("50%").tag(2)
-                        }
-                        .pickerStyle(.segmented).labelsHidden().frame(width: 120).disabled(!splitOk || p.split == 0)
+                        Segments(choices: [(1, T("원본")), (2, "50%")],
+                                 selection: Binding(get: { p.splitChoice }, set: { m.pickSplit($0) }), equal: true)
+                            .frame(width: 120).disabled(!splitOk || p.split == 0)
                         Spacer(minLength: 0)
                     }
                     if s.haveConfig && s.model == 3 { warn(T("화면 분할은 Mac 모델을 골라야 쓸 수 있습니다")).padding(.leading, StreamBlocks.label + 10) }
                     row(T("프레임")) {
-                        Picker("", selection: Binding(get: { p.fps }, set: { m.pickFps($0) })) {
-                            ForEach([30, 60, 90, 120], id: \.self) { Text("\($0)").tag($0) }
-                        }
-                        .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 220).disabled(!canEdit)
+                        Segments(choices: [30, 60, 90, 120].map { ($0, "\($0)") },
+                                 selection: Binding(get: { p.fps }, set: { m.pickFps($0) }), equal: true)
+                            .frame(maxWidth: 220).disabled(!canEdit)
                         Spacer(minLength: 0)
                     }
                     if let w = m.fpsWarning { warn(w).padding(.leading, StreamBlocks.label + 10) }
@@ -1717,17 +1940,37 @@ struct StreamBlocks: View {
             Button { m.applyPick() } label: {
                 Text(m.applyTitle).font(.system(size: 13, weight: .semibold)).frame(maxWidth: .infinity).frame(height: 30)
             }
-            .buttonStyle(.glassProminent)
+            .applyButton(flat)
             .buttonBorderShape(.capsule)
             .disabled(!(canEdit && m.dirty))
             .frame(width: width)
+            // the settings leave the pill for the menu bar (and a window of their own)
+            Button { m.setPillSettings(false) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "menubar.arrow.up.rectangle").font(.system(size: 11, weight: .medium))
+                    Text(T("설정을 메뉴 막대로 옮기기")).font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Color.ink.opacity(0.82))
+                .padding(.horizontal, 14).frame(height: 26).contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .pieceGlass(Capsule(), interactive: true)
+            .glassEffectID("stream-leave", in: ns)
+            .frame(width: width)
+            .help(T("다이나믹 아일랜드에는 상태, 소리, 전체 화면, 전원만 남습니다. 설정은 메뉴 막대의 설정 메뉴에서 엽니다."))
         }
         .font(.system(size: 13))
     }
-    static var label: CGFloat { Lang.shared.english ? 84 : 70 }   // (English names are longer)
+    /// The names on the left: as wide as the widest in the language in use (German ones are long), up to a
+    /// third of the piece; a longer one goes on two lines
+    static var label: CGFloat {
+        let widest = [T("해상도"), T("화면 분할"), T("프레임")].map { TextMeasure.width($0, 13, .regular) }.max() ?? 0
+        return min(max(70, widest.rounded(.up) + 4), 112)
+    }
     private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         HStack(spacing: 10) {
-            Text(title).frame(width: StreamBlocks.label, alignment: .leading)
+            Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .frame(width: StreamBlocks.label, alignment: .leading)
             content()
         }
         .frame(minHeight: 24)
@@ -1791,7 +2034,7 @@ struct ControlTile: View {
         .padding(.leading, 10).padding(.trailing, 11).padding(.vertical, 9)
         .frame(width: width, alignment: .leading)
         .opacity(enabled ? 1 : 0.45)
-        .glassEffect(.regular, in: .rect(cornerRadius: 28))
+        .pieceGlass(.rect(cornerRadius: 28))
         .animation(.spring(response: 0.26, dampingFraction: 0.8), value: pressed)
         .onChange(of: on) { _, _ in
             guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
@@ -1803,6 +2046,63 @@ struct ControlTile: View {
         .animation(.easeOut(duration: 0.18), value: on)
         .animation(.easeOut(duration: 0.12), value: hover)
         .animation(.easeOut(duration: 0.12), value: hoverText)
+    }
+}
+
+/// A row of choices drawn here, in place of macOS's segmented control. That control (NSSegmentedControl inside
+/// SwiftUI) can fail to settle on its own height when the window is on another screen (an external 4K one at
+/// 1920×1080 points): its height came out as 24.468969, "not between" 24.468969 and 24.468969, it asked for
+/// another layout pass, again and again, until AppKit gave up on the window and the app crashed. Everything
+/// here has whole-number sizes and is plain SwiftUI, so there is nothing to ask for a new pass.
+struct Segments<V: Hashable>: View {
+    let choices: [(value: V, title: String)]
+    @Binding var selection: V
+    /// Every choice as wide as the widest (and the row as wide as it is given); otherwise each fits its title
+    var equal = false
+    @Environment(\.isEnabled) private var enabled
+    @Namespace private var ns
+    @State private var hover: V?
+    static var height: CGFloat { 24 }
+    var body: some View {
+        // (in a narrow window or a long language: closer together and a little smaller, never cut off)
+        ViewThatFits(in: .horizontal) {
+            choicesRow(13, 12)
+            choicesRow(12, 7)
+            choicesRow(11, 4)
+            choicesRow(10, 2)
+        }
+    }
+    private func choicesRow(_ size: CGFloat, _ pad: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            ForEach(Array(choices.enumerated()), id: \.offset) { _, c in
+                let on = c.value == selection
+                Button { if !on { withAnimation(.snappy(duration: 0.22)) { selection = c.value } } } label: {
+                    Text(c.title)
+                        .font(.system(size: size, weight: on ? .medium : .regular))
+                        .lineLimit(1).fixedSize()
+                        .foregroundStyle(on ? Color.white : Color.ink.opacity(enabled ? 0.9 : 0.5))
+                        .padding(.horizontal, pad)
+                        .frame(maxWidth: equal ? .infinity : nil)
+                        .frame(height: Self.height - 4)
+                        .background {
+                            if on {
+                                Capsule().fill(Color.accentColor.opacity(enabled ? 1 : 0.45))
+                                    .matchedGeometryEffect(id: "on", in: ns)
+                            } else if hover == c.value && enabled {
+                                Capsule().fill(Color.ink.opacity(0.08))
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hover = $0 ? c.value : (hover == c.value ? nil : hover) }
+                .accessibilityLabel(c.title)
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .frame(height: Self.height)
+        .background(Capsule().fill(Color.ink.opacity(0.10)))
     }
 }
 
@@ -1834,6 +2134,7 @@ struct MousePage: View {
             .padding(.leading, 8).padding(.trailing, 14)
             .frame(height: 44)
             if on || !newer {
+                FitScroll(room: m.room(under: 44), about: 300) {
                 VStack(alignment: .leading, spacing: 12) {
                     if !newer {
                         Text(T("휴대폰의 Soras 앱을 최신 버전으로 업데이트하면 쓸 수 있습니다."))
@@ -1876,11 +2177,16 @@ struct MousePage: View {
                                 }
                             }
                         }
+                        // full screen / split screen: the edges inside one display are hard to tell from the
+                        // picture's, so only the ones that lead to another display should be on (the page may grow)
+                        if mouse.fullScreen && !m.macosFullScreen { EdgeNote(text: T("전체 화면에서는 서브 모니터 등 다른 화면과 이어진 가장자리에서만 활성화해 주세요.")) }
+                        if m.state.split != 0 { EdgeNote(text: T("화면 분할 중에는 서브 모니터 등 다른 화면과 이어진 가장자리에서만 활성화해 주세요.")) }
                         Text(T("게임 중엔 끄는 걸 추천합니다."))
                             .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 16)
+                }
             }
         }
         .frame(width: max(m.pillWidth, 340))
@@ -1888,9 +2194,72 @@ struct MousePage: View {
     }
     private func row(_ title: String, _ on: Binding<Bool>) -> some View {
         HStack(spacing: 10) {
-            Text(title).font(.system(size: 12.5, weight: .medium))
+            Text(title).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Toggle("", isOn: on).toggleStyle(.switch).labelsHidden().accessibilityLabel(title)
+        }
+    }
+}
+
+/// A note about where the pointer goes in and out (full screen, split screen): an info sign and the text, on as
+/// many lines as it takes
+struct EdgeNote: View {
+    var text: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "info.circle").font(.system(size: 11))
+            Text(text).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 11.5)).foregroundStyle(.secondary)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// "클립보드 공유": the switch, and how long a text may be to be passed on ("클립보드 용량")
+struct ClipboardPage: View {
+    @ObservedObject var m: ChromeModel
+    @ObservedObject private var clip = ClipboardShare.shared
+    var body: some View {
+        let newer = m.live.phoneV2 || !m.live.phoneLinked
+        let on = clip.on && newer
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                BackButton { m.go(.root) }
+                Text(T("클립보드 공유")).font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 0)
+                Toggle("", isOn: Binding(get: { on }, set: { v in withAnimation(ChromeModel.spring) { clip.on = v } }))
+                    .toggleStyle(.switch).labelsHidden().disabled(!newer)
+                    .accessibilityLabel(T("클립보드 공유"))
+            }
+            .padding(.leading, 8).padding(.trailing, 14)
+            .frame(height: 44)
+            VStack(alignment: .leading, spacing: 10) {
+                Text(T("Mac에서 복사한 글을 PC에 붙여 넣고, PC에서 복사한 글을 Mac에 붙여 넣을 수 있습니다 (글만)"))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if on {
+                    ClipboardLimit()
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 16)
+        }
+        .frame(width: max(m.pillWidth, 340))
+        .fixedSize()
+        .font(.system(size: 12.5))
+    }
+}
+
+/// "클립보드 용량": the choices, and what the limit is for
+struct ClipboardLimit: View {
+    @ObservedObject private var clip = ClipboardShare.shared
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(T("클립보드 용량")).font(.system(size: 12.5, weight: .medium))
+            Segments(choices: ClipboardShare.limitChoices.map { ($0, ClipboardShare.limitName($0)) },
+                     selection: Binding(get: { clip.limitKB }, set: { clip.limitKB = $0 }), equal: true)
+                .frame(maxWidth: .infinity)
+            Text(T("이보다 긴 글은 넘기지 않습니다. 긴 글은 휴대폰 데이터를 쓰고, 넘기는 동안 입력이 잠깐 밀릴 수 있습니다."))
+                .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -1903,10 +2272,29 @@ struct MouseAdvancedPage: View {
     @ObservedObject private var mouse = MouseAuto.shared
     @State private var opened: Set<String> = []
     @State private var contentHeight: CGFloat = 300
+    /// Set: not a page of the pill but a part of the settings window, this wide (no title row, no scrolling
+    /// of its own)
+    var plain: CGFloat? = nil
     var body: some View {
-        let width = min(max(m.viewSize.width - 28, 340), 720)
-        let room = max(m.viewSize.height - m.topInset - 6 - 44 - 24, 180)
-        VStack(spacing: 0) {
+        if let plain {
+            VStack(alignment: .trailing, spacing: 10) {
+                content(columns: plain >= 940 ? 3 : plain >= 600 ? 2 : 1)
+                Button(T("기본값으로")) { withAnimation(ChromeModel.spring) { mouse.resetAdvanced() } }
+                    .disabled(mouse.advancedIsDefault)
+            }
+            .frame(width: plain)
+            .font(.system(size: 12.5))
+        } else {
+            paged
+        }
+    }
+    private var paged: some View {
+        // as wide as the window lets it be: side by side there is room for everything at once, and a
+        // "위치별 지정" that is opened makes the page grow downwards (then scroll, in a low window)
+        let width = min(m.pageRoom, 1080)
+        let columns = width >= 940 ? 3 : width >= 600 ? 2 : 1
+        let room = m.room(under: 44)
+        return VStack(spacing: 0) {
             HStack(spacing: 10) {
                 BackButton { m.go(.mouse) }
                 Text(T("마우스 자동 전환 · 고급 설정")).font(.system(size: 13, weight: .semibold)).lineLimit(1)
@@ -1922,34 +2310,49 @@ struct MouseAdvancedPage: View {
             }
             .padding(.leading, 8).padding(.trailing, 14)
             .frame(height: 44)
-            ScrollView(.vertical) {
-                content(twoColumns: width >= 600)
-                    .padding(.horizontal, 14).padding(.bottom, 14)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
-                        withAnimation(ChromeModel.spring) { contentHeight = h }
+            ScrollViewReader { scroll in
+                ScrollView(.vertical) {
+                    content(columns: columns)
+                        .padding(.horizontal, 14).padding(.bottom, 14)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                            withAnimation(ChromeModel.spring) { contentHeight = h }
+                        }
+                }
+                .scrollIndicators(contentHeight > room + 1 ? .automatic : .never)
+                .frame(height: min(contentHeight, room))
+                // a "위치별 지정" just opened is brought into view whole (it may open below what is seen)
+                .onChange(of: opened) { old, now in
+                    guard let key = now.subtracting(old).first else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3 * SLOW) {
+                        withAnimation(.easeInOut(duration: 0.25)) { scroll.scrollTo("places-" + key, anchor: .bottom) }
                     }
+                }
             }
-            .scrollIndicators(contentHeight > room + 1 ? .automatic : .never)
-            .frame(height: min(contentHeight, room))
         }
         .frame(width: width)
         .font(.system(size: 12.5))
     }
 
-    @ViewBuilder private func content(twoColumns: Bool) -> some View {
+    @ViewBuilder private func content(columns: Int) -> some View {
         VStack(spacing: 10) {
             card {
                 switchRow(T("고급 설정 사용"), nil,
                           Binding(get: { mouse.advanced }, set: { v in withAnimation(ChromeModel.spring) { mouse.advanced = v } }))
             }
             Group {
-                if twoColumns {
+                if columns == 3 {
                     HStack(alignment: .top, spacing: 10) {
-                        VStack(spacing: 10) { enterCard; commandCard }
-                        VStack(spacing: 10) { exitCard; backgroundCard }
+                        enterCard
+                        exitCard
+                        VStack(spacing: 10) { backgroundCard; commandCard }
+                    }
+                } else if columns == 2 {
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(spacing: 10) { enterCard; backgroundCard }
+                        VStack(spacing: 10) { exitCard; commandCard }
                     }
                 } else {
-                    enterCard; exitCard; commandCard; backgroundCard
+                    enterCard; exitCard; backgroundCard; commandCard
                 }
             }
             .disabled(!mouse.advanced).opacity(mouse.advanced ? 1 : 0.42)
@@ -1966,7 +2369,7 @@ struct MouseAdvancedPage: View {
                       Binding(get: { mouse.pushEnter }, set: { v in withAnimation(ChromeModel.spring) { mouse.pushEnter = v } }))
             if mouse.pushEnter {
                 amount(T("미는 정도"), $mouse.enterNeed, 20...300, MouseAuto.enterNeedDefault)
-                places("pushEnter", T("밀어야 들어가는 곳"), $mouse.pushEnterZones)
+                places("pushEnter", T("밀어야 들어가는 곳"), $mouse.pushEnterZones, within: mouse.enterZones)
             }
         }
     }
@@ -1980,7 +2383,7 @@ struct MouseAdvancedPage: View {
                       Binding(get: { mouse.push }, set: { v in withAnimation(ChromeModel.spring) { mouse.push = v } }))
             if mouse.push {
                 amount(T("미는 정도"), $mouse.exitNeed, 40...500, MouseAuto.exitNeedDefault)
-                places("pushExit", T("밀어야 나가는 곳"), $mouse.pushExitZones)
+                places("pushExit", T("밀어야 나가는 곳"), $mouse.pushExitZones, within: mouse.exitZones)
             }
         }
     }
@@ -1988,14 +2391,31 @@ struct MouseAdvancedPage: View {
         card {
             switchRow(T("⌘를 누른 채로만 드나들기"), nil,
                       Binding(get: { mouse.command }, set: { v in withAnimation(ChromeModel.spring) { mouse.command = v } }))
-            if mouse.command { places("command", T("⌘가 필요한 곳"), $mouse.commandZones) }
+            if mouse.command { places("command", T("⌘가 필요한 곳"), $mouse.commandZones, within: mouse.enterZones.union(mouse.exitZones)) }
         }
     }
     private var backgroundCard: some View {
         card {
-            switchRow(T("다른 앱을 쓰는 중에도 들어가기"), T("다른 앱을 쓰다가 클릭하지 않고 포인터만 옮겨도 들어갑니다. 다른 창이 화면을 가린 곳에서는 들어가지 않습니다."),
+            switchRow(T("다른 앱 사용 중에도 활성화"), T("창을 전환하지 않고도 마우스를 자동 전환합니다."),
                       Binding(get: { mouse.background }, set: { v in withAnimation(ChromeModel.spring) { mouse.background = v } }))
-            if mouse.background { places("background", T("이렇게 들어갈 수 있는 곳"), $mouse.backgroundZones) }
+            if mouse.background {
+                places("background", nil, $mouse.backgroundZones, within: mouse.enterZones)
+                // two windows side by side (each half the screen) overlap by a few points: that much is let pass
+                HStack(spacing: 10) {
+                    Text(T("데드라인 허용 폭")).fixedSize()
+                    Slider(value: Binding(get: { mouse.overlapAllow }, set: { mouse.overlapAllow = ($0 / 2).rounded() * 2 }), in: 0...60)
+                        .accessibilityLabel(T("데드라인 허용 폭"))
+                    Text("\(Int(mouse.overlapAllow)) pt").monospacedDigit().font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .frame(width: 38, alignment: .trailing)
+                    SoftButton { withAnimation(.easeInOut(duration: 0.2)) { mouse.overlapAllow = MouseAuto.overlapAllowDefault } } label: {
+                        Image(systemName: "arrow.counterclockwise").font(.system(size: 11, weight: .bold)).frame(width: 26, height: 24)
+                    }
+                    .disabled(mouse.overlapAllow == MouseAuto.overlapAllowDefault)
+                    .help(T("기본값으로")).accessibilityLabel(T("%@ 기본값으로", T("데드라인 허용 폭")))
+                }
+                Text(T("창이 겹쳐 있어도 들어갈 수 있습니다."))
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -2035,8 +2455,11 @@ struct MouseAdvancedPage: View {
         }
     }
     /// "위치별 지정": folded away until asked for; opened, the places this one option holds at
-    private func places(_ key: String, _ title: String, _ zones: Binding<Set<MouseZone>>) -> some View {
+    /// within: the places "들어가기" / "나가기" leave open. The others cannot be picked here (there is nothing
+    /// to pick: the pointer does not pass there at all), and come back as they were once they are open again.
+    private func places(_ key: String, _ title: String?, _ zones: Binding<Set<MouseZone>>, within: Set<MouseZone>) -> some View {
         let open = opened.contains(key)
+        let count = zones.wrappedValue.intersection(within).count
         return VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(ChromeModel.spring) { if open { opened.remove(key) } else { opened.insert(key) } }
@@ -2044,8 +2467,8 @@ struct MouseAdvancedPage: View {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(open ? 90 : 0))
                     Text(T("위치별 지정")).font(.system(size: 12, weight: .medium))
-                    if zones.wrappedValue.count < MouseZone.allCases.count {
-                        Text(T("%@곳", "\(zones.wrappedValue.count)")).font(.system(size: 11)).foregroundStyle(.secondary)
+                    if count < MouseZone.allCases.count {
+                        Text(T("%@곳", "\(count)")).font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }
@@ -2053,16 +2476,21 @@ struct MouseAdvancedPage: View {
             }
             .buttonStyle(.plain)
             if open {
-                Text(title).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                EdgeMap(zones: zones)
+                if let title {
+                    Text(title).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                EdgeMap(zones: zones, within: within)
             }
         }
+        .id("places-" + key)
     }
 }
 
 /// A small picture of the stream's window with a button on each place the pointer may go in and out by
 struct EdgeMap: View {
     @Binding var zones: Set<MouseZone>
+    /// The places that can be picked at all (the others are shown off and dim, and do not take a click)
+    var within: Set<MouseZone> = Set(MouseZone.allCases)
     var body: some View {
         let w: CGFloat = 232, h: CGFloat = 112
         ZStack {
@@ -2081,7 +2509,8 @@ struct EdgeMap: View {
         .frame(height: h + 30)
     }
     private func chip(_ z: MouseZone) -> some View {
-        let on = zones.contains(z)
+        let open = within.contains(z)
+        let on = zones.contains(z) && open
         return Button { withAnimation(.easeOut(duration: 0.15)) { if on { zones.remove(z) } else { zones.insert(z) } } } label: {
             Text(z.name).font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(on ? Color.white : Color.ink.opacity(0.75))
@@ -2091,6 +2520,8 @@ struct EdgeMap: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .disabled(!open).opacity(open ? 1 : 0.4)
+        .animation(.easeOut(duration: 0.15), value: open)
         .accessibilityLabel(z.name).accessibilityValue(on ? T("켬") : T("끔"))
     }
 }
@@ -2170,17 +2601,18 @@ struct HudSettings: View {
         return max(520, (labelWidth + 10 + choices).rounded(.up))
     }
     private var labelWidth: CGFloat { Self.labelWidth }
+    /// As wide as this (the window may be narrower than `HudSettings.width`: the names then go above their rows)
+    var width: CGFloat = HudSettings.width
     var body: some View {
         let c = m.hud, d = HudConfig()
         VStack(alignment: .leading, spacing: 13) {
             row(T("표시 수준")) {
-                Picker("", selection: Binding(get: { c.level }, set: { m.setHudLevel($0) })) {
-                    ForEach(0..<5, id: \.self) { Text(HudConfig.levelNames[$0]).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
+                Segments(choices: (0..<5).map { ($0, HudConfig.levelNames[$0]) },
+                         selection: Binding(get: { c.level }, set: { m.setHudLevel($0) }))
             }
             if c.level == 4 {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: 3), alignment: .leading, spacing: 8) {
+                let narrow = width < labelWidth + 10 + 360
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .leading), count: narrow ? 2 : 3), alignment: .leading, spacing: 8) {
                     ForEach(HudItem.allCases) { item in
                         Toggle(item.title, isOn: Binding(get: { c.custom.contains(item) }, set: { on in
                             if on { m.hud.custom.insert(item) } else { m.hud.custom.remove(item) }
@@ -2189,14 +2621,12 @@ struct HudSettings: View {
                     }
                 }
                 .font(.system(size: 12.5))
-                .padding(.leading, labelWidth + 10)
+                .padding(.leading, narrow ? 0 : labelWidth + 10)
                 .transition(.opacity)
             }
             row(T("위치")) {
-                Picker("", selection: Binding(get: { c.position }, set: { m.hud.position = $0 })) {
-                    ForEach(0..<5, id: \.self) { Text(HudConfig.positionNames[$0]).tag($0) }
-                }
-                .pickerStyle(.segmented).labelsHidden()
+                Segments(choices: (0..<5).map { ($0, HudConfig.positionNames[$0]) },
+                         selection: Binding(get: { c.position }, set: { m.hud.position = $0 }))
             }
             Divider()
             row("Liquid Glass") {
@@ -2227,12 +2657,19 @@ struct HudSettings: View {
                    set: { m.hud.fontSize = $0.rounded() }, reset: { m.hud.fontSize = d.fontSize })
         }
         .font(.system(size: 13))
-        .frame(width: Self.width)
+        .frame(width: width)
     }
     private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
-        HStack(spacing: 10) {
-            Text(title).frame(width: labelWidth, alignment: .leading)
-            content()
+        // (beside its name if that fits; otherwise under it)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Text(title).frame(width: labelWidth, alignment: .leading)
+                content()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                content()
+            }
         }
         .frame(minHeight: 24)
     }
@@ -2324,6 +2761,31 @@ final class ChromeController {
 
         if onPill { showPill() } else if mayHide { hidePillSoon() }
         if onBar { showBar() } else if onPill { setBar(false) } else { hideBarSoon() }
+
+        // the pointer rests on the green button: the menu for placing the window comes up (as macOS's does)
+        let onGreen = model.barShown && model.windowed && model.greenFrame.insetBy(dx: -2, dy: -2).contains(p)
+        if onGreen != wasOnGreen {
+            wasOnGreen = onGreen
+            tileWait?.cancel(); tileWait = nil
+            if onGreen {
+                let work = DispatchWorkItem { [weak self] in self?.popTileMenu() }
+                tileWait = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: work)
+            }
+        }
+    }
+    private var wasOnGreen = false
+    private var tileWait: DispatchWorkItem?
+    private func popTileMenu() {
+        tileWait = nil
+        guard model.barShown, model.windowed, NSEvent.pressedMouseButtons == 0, let w = host.window, w.isKeyWindow else { return }
+        let green = model.greenFrame
+        let q = host.convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        let p = CGPoint(x: q.x, y: host.isFlipped ? q.y : host.bounds.height - q.y)
+        guard green.insetBy(dx: -2, dy: -2).contains(p) else { wasOnGreen = false; return }
+        let at = NSPoint(x: max(green.minX - 46, 8), y: host.isFlipped ? green.maxY + 9 : host.bounds.height - green.maxY - 9)
+        TileMenu.pop(in: host, at: at, pick: model.windowTile)
+        wasOnGreen = false
     }
 
     func pointerLeft() {
@@ -2348,6 +2810,10 @@ final class ChromeController {
         if model.windowed && p.y <= ChromeController.barZone { return .app }   // title bar: drags the window
         return .capture
     }
+
+    /// The pill out, and kept out (while model.settingsMoving) / let go again: it hides as usual
+    func holdPill() { showPill() }
+    func letPillGo() { hidePillSoon() }
 
     func closePanel() {
         guard model.expanded else { return }

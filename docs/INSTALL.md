@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- **Mac**: Apple Silicon M3 or later, macOS 26 or later
+- **Mac**: Apple Silicon Mac, macOS 26 or later (AV1 needs an M3 or later; on M1 or M2 choose HEVC or H.264 on the phone)
 - **Phone**: Android phone (arm64), USB 2.0 or faster data cable
 - **PC**: Windows gaming PC with [Apollo](https://github.com/ClassicOldSong/Apollo) installed. Sunshine is not supported. Turn on Apollo's virtual display: in Soras on the phone, **Settings › Video Settings › Use Virtual Display**.
 

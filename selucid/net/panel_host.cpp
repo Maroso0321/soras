@@ -8,6 +8,7 @@
 #include <enet/enet.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -167,7 +168,8 @@ void HandleRequest(const sl::RequestPacket& r) {
             if (split == (int)sl::SplitNative || split == (int)sl::SplitHalf) {
                 // the host, not the panel, knows the real screen: it decides the size
                 w = s.splitWidth; h = s.splitHeight;
-                if (split == (int)sl::SplitHalf) { w = Even(w / 2); h = Even(h / 2); }
+                // (rounded as the phone and the controls round it: to the nearest even number)
+                if (split == (int)sl::SplitHalf) { w = (int)std::lround(w / 4.0) * 2; h = (int)std::lround(h / 4.0) * 2; }
             }
             std::uint32_t id = NewCard(sl::CardStream, (std::uint32_t)std::max(w, 0), (std::uint32_t)std::max(h, 0),
                                        (std::uint32_t)std::max(fps, 0), (std::uint32_t)std::max(kbps, 0));

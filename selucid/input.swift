@@ -8,6 +8,8 @@ import GameController
 import CoreHaptics
 import Darwin
 import Carbon.HIToolbox
+import IOKit
+import IOKit.hidsystem
 
 /// For trying things with tools/fake_phone.py while a real phone is plugged in
 /// (`defaults write app.selucid testPortBase -int 37300`, and the script's --port-base): the three links go to
@@ -38,6 +40,11 @@ struct PhoneConfig {
     var split = 0
     /// The phone knows the newer messages (the pointer's place, clipboard text, split screen)
     var v2 = false
+    /// "F1~F12를 PC로 보내기" (the phone's Mac connection settings): see FnKeyMode
+    var fnKeys = false
+    /// The phone knows message 18 (what this Mac can play), takes clipboard text up to 16 MB, and says
+    /// which codec each video unit is in
+    var v3 = false
 }
 
 final class InputSender {
@@ -103,7 +110,7 @@ final class InputSender {
         func u16(_ b: [UInt8], _ i: Int) -> UInt16 { UInt16(b[i]) << 8 | UInt16(b[i + 1]) }
         defer {   // link gone: forget the socket so start() reconnects
             q.sync { if self.fd == s { close(s); self.fd = -1 } }
-            DispatchQueue.main.async { if !self.linked { self.v2 = false } }
+            DispatchQueue.main.async { if !self.linked { self.v2 = false; self.v3 = false; self.toldCaps = false } }
         }
         var hostRange: (Double, Double)?
         while true {
@@ -132,8 +139,8 @@ final class InputSender {
                                       bitrateKbps: kbps, model: Int(b[10]), sizeInch: Int(b[11]),
                                       statusBar: b[12] & 1 != 0, streaming: b[12] & 2 != 0,
                                       macosFullScreen: b[12] & 4 != 0,
-                                      split: min(Int(b[12] >> 3) & 3, 2), v2: b[12] & 0x20 != 0)
-                DispatchQueue.main.async { self.v2 = cfg.v2; self.onConfig?(cfg) }
+                                      split: min(Int(b[12] >> 3) & 3, 2), v2: b[12] & 0x20 != 0, fnKeys: b[12] & 0x40 != 0, v3: b[12] & 0x80 != 0)
+                DispatchQueue.main.async { self.v2 = cfg.v2; self.v3 = cfg.v3; self.onConfig?(cfg) }
             case 11:   // settings answer: u32 length, JSON
                 guard let h = read(4) else { return }
                 let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
@@ -193,11 +200,22 @@ final class InputSender {
         send([14] + be16(max(0, min(w - 1, x))) + be16(max(0, min(h - 1, y))) + be16(w) + be16(h))
     }
 
+    /// What this Mac can do (message 18), once per link, to a phone that knows the message
+    func sendCaps(av1: Bool) {
+        guard v3, !toldCaps else { return }
+        toldCaps = true
+        send([18, av1 ? 1 : 0])
+    }
+    private var toldCaps = false
+    private(set) var v3 = false
+
+    /// The longest clipboard text the phone takes, in bytes (an older phone app ends the link over more than 1 MB)
+    var clipboardMost: Int { v3 ? 16 << 20 : 1 << 20 }
     /// Text for the PC's clipboard (answered with message 16). False if it was not sent (too long, old phone app)
     @discardableResult
-    func sendClipboard(_ text: String) -> Bool {
+    func sendClipboard(_ text: String, most: Int = 1 << 20) -> Bool {
         let d = [UInt8](text.utf8)
-        guard v2, d.count <= 1 << 20 else { return false }
+        guard v2, d.count <= min(most, clipboardMost) else { return false }
         send([15] + be32(UInt32(d.count)) + d)
         return true
     }
@@ -304,7 +322,7 @@ final class MouseAuto: ObservableObject {
     private static func save(_ zones: Set<MouseZone>, _ key: String) {
         UserDefaults.standard.set(zones.map(\.rawValue).sorted(), forKey: key)
     }
-    static let exitNeedDefault = 150.0, enterNeedDefault = 80.0
+    static let exitNeedDefault = 150.0, enterNeedDefault = 80.0, overlapAllowDefault = 12.0
 
     /// The pointer starts controlling the PC when it moves onto the picture, and is the Mac's again when it leaves
     @Published var on = UserDefaults.standard.bool(forKey: "mouseAuto") { didSet { UserDefaults.standard.set(on, forKey: "mouseAuto") } }
@@ -331,6 +349,9 @@ final class MouseAuto: ObservableObject {
     /// The pointer goes in while another app is in use too (where no other window lies over the picture)
     @Published var background = UserDefaults.standard.bool(forKey: "mouseBackground") { didSet { UserDefaults.standard.set(background, forKey: "mouseBackground") } }
     @Published var backgroundZones = MouseAuto.load("mouseBackgroundZones", MouseAuto.all) { didSet { MouseAuto.save(backgroundZones, "mouseBackgroundZones") } }
+    /// Going in from another app: that much of another window lying over the picture's edge is let pass
+    /// (two windows side by side, each half the screen, overlap by a few points)
+    @Published var overlapAllow = UserDefaults.standard.object(forKey: "mouseOverlapAllow") as? Double ?? MouseAuto.overlapAllowDefault { didSet { UserDefaults.standard.set(overlapAllow, forKey: "mouseOverlapAllow") } }
     /// It works in full screen too (only the borderless kind: macOS full screen is a Space of its own)
     @Published var fullScreen = UserDefaults.standard.bool(forKey: "mouseFullScreen") { didSet { UserDefaults.standard.set(fullScreen, forKey: "mouseFullScreen") } }
 
@@ -343,7 +364,7 @@ final class MouseAuto: ObservableObject {
     func pushToEnter(_ z: MouseZone) -> Bool { advanced && pushEnter && pushEnterZones.contains(z) }
     func needsCommand(_ z: MouseZone) -> Bool { advanced && command && commandZones.contains(z) }
     func inBackground(_ z: MouseZone) -> Bool { advanced && background && backgroundZones.contains(z) }
-    var anyBackground: Bool { on && advanced && background && !backgroundZones.isEmpty }
+    var anyBackground: Bool { on && advanced && background && !backgroundZones.isDisjoint(with: enterZones) }
     var exitPush: Double { advanced ? exitNeed : MouseAuto.exitNeedDefault }
 
     /// The advanced settings as they are before anything is changed: the places of the simple choice, and
@@ -355,11 +376,13 @@ final class MouseAuto: ObservableObject {
         exitNeed = MouseAuto.exitNeedDefault; enterNeed = MouseAuto.enterNeedDefault
         command = false; commandZones = MouseAuto.all
         background = false; backgroundZones = MouseAuto.all
+        overlapAllow = MouseAuto.overlapAllowDefault
     }
     var advancedIsDefault: Bool {
         enterZones == zones && exitZones == zones && !pushEnter && push && pushEnterZones == MouseAuto.all
             && pushExitZones == MouseAuto.all && exitNeed == MouseAuto.exitNeedDefault && enterNeed == MouseAuto.enterNeedDefault
             && !command && commandZones == MouseAuto.all && !background && backgroundZones == MouseAuto.all
+            && overlapAllow == MouseAuto.overlapAllowDefault
     }
 
     /// Split screen was turned on: the picture is the left half, so the pointer has to get out by the right.
@@ -373,6 +396,58 @@ final class MouseAuto: ObservableObject {
             if advanced { enterZones = [.right]; exitZones = [.right] }
             on = true
         }
+    }
+}
+
+/// Mission Control (F3) or another of macOS's window overviews is up. While it is, the pointer is the Mac's:
+/// the picture's window is only a small copy of itself there, and a pointer that wandered over where the
+/// window really is would start controlling the PC out of nowhere.
+/// (macOS has no way to ask. While an overview is up its window manager has a shield over the whole
+/// screen, a window of its own above the apps' and below the Dock's; at any other time it has none there.)
+enum MissionControl {
+    // macOS says nothing when Mission Control opens (2026-12-12, listened for: no distributed, workspace or
+    // Accessibility notification of the Dock or WindowManager came with F3). So the list of windows on screen
+    // is looked at, but on a thread of its own: it takes 1-10 ms a time (more while the screen is recorded),
+    // and done on the main thread it held up the glass drop. The main thread only reads the last answer.
+    private static let lock = NSLock()
+    private static var seen = false, asked = 0.0
+    private static var timer: DispatchSourceTimer?
+    private static let queue = DispatchQueue(label: "selucid.missioncontrol", qos: .utility)
+
+    /// Mission Control (or App Exposé) is on screen. Costs nothing: the last answer of the watcher, which runs
+    /// while someone keeps asking (and stops 2 s after the last question)
+    static var up: Bool {
+        lock.lock()
+        asked = CACurrentMediaTime()
+        let s = seen, running = timer != nil
+        lock.unlock()
+        if !running { start() }
+        return s
+    }
+
+    private static func start() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        t.setEventHandler {
+            let v = look()
+            lock.lock()
+            seen = v
+            if CACurrentMediaTime() - asked > 2 { timer?.cancel(); timer = nil; seen = false }
+            lock.unlock()
+        }
+        lock.lock(); timer = t; lock.unlock()
+        t.resume()
+    }
+
+    private static func look() -> Bool {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return false }
+        for w in list {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 10, layer <= 23 else { continue }
+            guard (w[kCGWindowOwnerName as String] as? String) == "WindowManager",
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat], (b["Width"] ?? 0) >= 600 else { continue }
+            return true
+        }
+        return false
     }
 }
 
@@ -436,6 +511,8 @@ final class EdgeBulge {
     /// how far from the edge the glass reaches, where it is along the edge, and (once through) how much of
     /// it has let go of the edge
     private var reach: CGFloat = 0, along: CGFloat = 0, letGo: CGFloat = 0
+    /// going out: where the pointer is along the edge, from the strip's middle (the drop comes out there)
+    private var slide: CGFloat = 0
     private var holdsPointer = false
 
     init() {
@@ -471,13 +548,22 @@ final class EdgeBulge {
         if entering || atScreenEdge { out = CGVector(dx: -out.dx, dy: -out.dy) }
         way = out
         var c = at
-        let keep: CGFloat = 100   // (along the edge the strip stays on the picture)
-        switch zone {
-        case .left: c.x = box.minX; c.y = min(max(at.y, box.minY + keep), box.maxY - keep)
-        case .right: c.x = box.maxX; c.y = min(max(at.y, box.minY + keep), box.maxY - keep)
-        case .bottom: c.y = box.minY; c.x = min(max(at.x, box.minX + keep), box.maxX - keep)
-        case .topLeft, .topRight: c.y = box.maxY; c.x = min(max(at.x, box.minX + keep), box.maxX - keep)
+        // (along the edge the strip stays on the picture: its middle keeps half its length from the corners.
+        // The drop does not: it comes out where the pointer is, also right beside a corner)
+        func kept(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
+            let keep = min(100, max(0, (hi - lo) / 2))
+            return min(max(v, lo + keep), hi - keep)
         }
+        switch zone {
+        case .left: c.x = box.minX; c.y = kept(at.y, box.minY, box.maxY)
+        case .right: c.x = box.maxX; c.y = kept(at.y, box.minY, box.maxY)
+        case .bottom: c.y = box.minY; c.x = kept(at.x, box.minX, box.maxX)
+        case .topLeft, .topRight: c.y = box.maxY; c.x = kept(at.x, box.minX, box.maxX)
+        }
+        // (the whole drop stays on the edge's length: its middle keeps half its own width from the corners)
+        let half: CGFloat = 33
+        func on(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { hi - lo > 2 * half ? min(max(v, lo + half), hi - half) : (lo + hi) / 2 }
+        slide = upright ? on(at.y, box.minY, box.maxY) - c.y : on(at.x, box.minX, box.maxX) - c.x
         self.amount = amount
         self.entering = entering
         letGo = 0
@@ -526,7 +612,9 @@ final class EdgeBulge {
         } else {
             let size = 22 + 34 * ease + 10 * min(over, 1)
             let out = ease * 24 + over * 64
-            drop.frame = NSRect(x: mid + way.dx * out - size / 2, y: mid + way.dy * out - size / 2, width: size, height: size)
+            let s = slide
+            drop.frame = NSRect(x: mid + way.dx * out + (upright ? 0 : s) - size / 2, y: mid + way.dy * out + (upright ? s : 0) - size / 2,
+                                width: size, height: size)
             drop.cornerRadius = size / 2
         }
     }
@@ -601,6 +689,15 @@ final class ClipboardShare: ObservableObject {
     @Published var on = UserDefaults.standard.bool(forKey: "clipboardShare") {
         didSet { UserDefaults.standard.set(on, forKey: "clipboardShare"); if on { seen = -1 } }
     }
+    /// "클립보드 용량": the longest text that is passed on, either way, in KB (0: no limit of its own; the
+    /// link's is 16 MB). A long text takes the same way as the keys and the mouse, and the phone's data.
+    @Published var limitKB = UserDefaults.standard.object(forKey: "clipboardLimitKB") as? Int ?? ClipboardShare.limitDefault {
+        didSet { UserDefaults.standard.set(limitKB, forKey: "clipboardLimitKB") }
+    }
+    static let limitDefault = 1024
+    static let limitChoices = [64, 256, 1024, 4096, 0]
+    static func limitName(_ kb: Int) -> String { kb == 0 ? T("제한 없음") : kb >= 1024 ? "\(kb / 1024) MB" : "\(kb) KB" }
+    private var most: Int { limitKB == 0 ? 16 << 20 : limitKB << 10 }
     /// Something to tell the user (text, good news or not)
     var say: ((String, Bool) -> Void)?
     /// The Mac's clipboard as last sent, or as put there from the PC (its change count)
@@ -626,7 +723,7 @@ final class ClipboardShare: ObservableObject {
         let types = pb.types?.map(\.rawValue) ?? []
         if types.contains("org.nspasteboard.ConcealedType") || types.contains("org.nspasteboard.TransientType") { return }
         guard let text = pb.string(forType: .string), !text.isEmpty else { return }
-        if !InputSender.shared.sendClipboard(text) {
+        if !InputSender.shared.sendClipboard(text, most: most) {
             say?(T("복사한 글이 너무 길어 PC로 보내지 않았습니다"), false)
         }
     }
@@ -639,6 +736,10 @@ final class ClipboardShare: ObservableObject {
 
     private func received(_ text: String) {
         guard on, !text.isEmpty else { return }
+        if text.utf8.count > most {
+            say?(T("PC에서 복사한 글이 너무 길어 Mac으로 가져오지 않았습니다"), false)
+            return
+        }
         let pb = NSPasteboard.general
         if pb.string(forType: .string) != text {
             pb.clearContents()
@@ -676,7 +777,7 @@ final class InputCapture {
     /// The picture's window: 0 a window, 1 borderless over the whole screen, 2 macOS full screen
     var fullKind: () -> Int = { 0 }
     private var auto: Bool {
-        guard MouseAuto.shared.on, InputSender.shared.v2 else { return false }
+        guard MouseAuto.shared.on, InputSender.shared.v2, !MissionControl.up else { return false }
         switch fullKind() {
         case 0: return true
         case 1: return MouseAuto.shared.fullScreen
@@ -725,6 +826,7 @@ final class InputCapture {
 
     func capture() {
         guard !captured, let w = window, w.isKeyWindow else { return }
+        if MouseAuto.shared.on, MissionControl.up { return }
         captured = true
         FunctionKeys.shared.onKey = { [weak self] code, down in
             guard let self, self.captured else { return }
@@ -733,6 +835,7 @@ final class InputCapture {
             self.key(code, down: down, flags: flags)
         }
         FunctionKeys.shared.on()
+        FnKeyMode.shared.begin()
         if auto, let box = pictureRect(), box.width > 4, box.height > 4 {
             // the pointer stays where it is (hidden) and is followed from there
             pointing = true
@@ -752,6 +855,9 @@ final class InputCapture {
         comboArmed = false; comboDirty = false
         let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             guard let self, self.captured else { return }
+            // F3 (Mission Control) and the like: the pointer is the Mac's at once, and stays so until it
+            // has left the picture and come back
+            if MouseAuto.shared.on, MissionControl.up { self.release(); self.wasInside = true; return }
             self.checkReleaseCombo(NSEvent.modifierFlags)
             // a push that was given up: the glass on the edge sinks back
             if self.push > 0, CACurrentMediaTime() - self.pushAt > 0.3 {
@@ -767,6 +873,7 @@ final class InputCapture {
     func release() {
         guard captured else { return }
         captured = false
+        FnKeyMode.shared.end()
         FunctionKeys.shared.off()
         comboPoll?.invalidate(); comboPoll = nil
         // Lift anything still held so nothing gets stuck down on the PC
@@ -779,7 +886,7 @@ final class InputCapture {
             let screenH = NSScreen.screens.first?.frame.height ?? 0
             CGWarpMouseCursorPosition(CGPoint(x: vp.x, y: screenH - vp.y))
             if push > 0 { push = 0; pushZone = nil; bulge.relax() }
-            wasInside = deep(pictureRect()).map { $0.contains(vp) } ?? true
+            wasInside = deep(pictureRect().map(edgeBox)).map { $0.contains(vp) } ?? true
         }
         CGAssociateMouseAndMouseCursorPosition(1)
         NSCursor.unhide()
@@ -796,10 +903,42 @@ final class InputCapture {
         guard let scr = window?.screen?.frame else { return (false, false, false, false) }
         return (box.minX - scr.minX < 1.5, scr.maxX - box.maxX < 1.5, box.minY - scr.minY < 1.5, scr.maxY - box.maxY < 1.5)
     }
+    /// Full screen with another screen beside this one: the edges the pointer goes in and out by are the
+    /// screen's own, not the picture's (a picture of another shape has black bars beside it; they are not
+    /// "outside"). There the pointer gets out only where a screen goes on, and nowhere else. With no other
+    /// screen at all (or in a window) it is the picture itself, as ever.
+    private func edgeBox(_ box: NSRect) -> NSRect {
+        guard fullKind() != 0, let scr = window?.screen else { return box }
+        let f = scr.frame
+        guard NSScreen.screens.contains(where: { $0 != scr && $0.frame.insetBy(dx: -2, dy: -2).intersects(f) }) else { return box }
+        return f
+    }
+    /// The pointer needs this much room past an edge to be "out" there (less: there is no going out that way)
+    private static let roomNeeded: CGFloat = 12
+    /// How far the pointer could go on from `p`, a place on the picture's edge, straight out of the picture
+    /// (side: 0 left, 1 right, 2 bottom, 3 top): to the end of this screen, or of the screens that go on from it
+    private static func room(_ side: Int, from p: CGPoint) -> CGFloat {
+        let d = CGVector(dx: side == 0 ? -1 : side == 1 ? 1 : 0, dy: side == 2 ? -1 : side == 3 ? 1 : 0)
+        var far: CGFloat = 0
+        for _ in 0..<8 {
+            let q = CGPoint(x: p.x + d.dx * (far + 1), y: p.y + d.dy * (far + 1))
+            guard let f = NSScreen.screens.map(\.frame).first(where: { $0.contains(q) }) else { break }
+            let end = side == 0 ? p.x - f.minX : side == 1 ? f.maxX - p.x : side == 2 ? p.y - f.minY : f.maxY - p.y
+            if end <= far { break }
+            far = end
+        }
+        return max(0, far)
+    }
     /// The picture without a strip along those sides: left there, the pointer is "out" until it is past the strip
     private func deep(_ box: NSRect?) -> NSRect? {
         guard let box else { return nil }
-        let s = screenSides(box), d: CGFloat = 28
+        var s = screenSides(box)
+        let d: CGFloat = 28
+        // (a side on the screen's edge with another screen going on past it is a side like any other)
+        if s.left, Self.room(0, from: CGPoint(x: box.minX, y: box.midY)) >= Self.roomNeeded { s.left = false }
+        if s.right, Self.room(1, from: CGPoint(x: box.maxX, y: box.midY)) >= Self.roomNeeded { s.right = false }
+        if s.bottom, Self.room(2, from: CGPoint(x: box.midX, y: box.minY)) >= Self.roomNeeded { s.bottom = false }
+        if s.top, Self.room(3, from: CGPoint(x: box.midX, y: box.maxY)) >= Self.roomNeeded { s.top = false }
         return NSRect(x: box.minX + (s.left ? d : 0), y: box.minY + (s.bottom ? d : 0),
                       width: box.width - (s.left ? d : 0) - (s.right ? d : 0), height: box.height - (s.bottom ? d : 0) - (s.top ? d : 0))
     }
@@ -821,13 +960,17 @@ final class InputCapture {
     /// (Called for every move of the pointer here, and from `awayPoll` while another app is in use.)
     private func maybeEnter() {
         let m = MouseAuto.shared
-        guard auto, let w = window, w.isVisible, !w.isMiniaturized, let box = pictureRect(), let inner = deep(box) else {
+        guard auto, let w = window, w.isVisible, !w.isMiniaturized, let picture = pictureRect() else {
             wasInside = true; dropEnter(); return
         }
+        let box = edgeBox(picture)
+        guard let inner = deep(box) else { wasInside = true; dropEnter(); return }
         let front = NSApp.isActive
         if front, !w.isKeyWindow { wasInside = true; dropEnter(); return }
         let p = NSEvent.mouseLocation
-        let inside = inner.contains(p)
+        // (while another app is in use, the picture under another window is not the picture: the pointer
+        // is "in" only where the picture can be seen. So it also comes in when it comes off that window.)
+        let inside = inner.contains(p) && (front || Self.clear(at: p, of: w))
         defer { wasInside = inside }
         guard inside else { dropEnter(); return }
         let command = NSEvent.modifierFlags.contains(.command)
@@ -857,8 +1000,19 @@ final class InputCapture {
         let d: [(CGFloat, MouseZone?)] = [(p.x - inner.minX, .left), (inner.maxX - p.x, .right), (p.y - inner.minY, .bottom),
                                           (inner.maxY - p.y, topZone(p.x, box))]
         guard let near = d.min(by: { $0.0 < $1.0 }), near.0 < 60, let zone = near.1, m.mayEnter(zone) else { return }
-        // (while another app is in use: only if asked for, and not where another window lies over the picture)
-        if !front { guard m.inBackground(zone), Self.clear(at: p, of: w) else { return } }
+        // (while another app is in use: only if asked for, and not where another window lies over the picture
+        // by more than a little: two windows side by side may overlap by a few points)
+        if !front {
+            guard m.inBackground(zone) else { return }
+            let edge: CGPoint
+            switch zone {
+            case .left: edge = CGPoint(x: inner.minX + 0.5, y: p.y)
+            case .right: edge = CGPoint(x: inner.maxX - 0.5, y: p.y)
+            case .bottom: edge = CGPoint(x: p.x, y: inner.minY + 0.5)
+            case .topLeft, .topRight: edge = CGPoint(x: p.x, y: inner.maxY - 0.5)
+            }
+            guard Self.covered(from: edge, to: p, of: w) <= CGFloat(max(0, m.overlapAllow)) + 0.5 else { return }
+        }
         if m.needsCommand(zone), !command { return }
         if m.pushToEnter(zone) { enterZone = zone; return }
         enter(front)
@@ -875,6 +1029,20 @@ final class InputCapture {
     private static func clear(at p: CGPoint, of w: NSWindow) -> Bool {
         let n = NSWindow.windowNumber(at: p, belowWindowWithWindowNumber: 0)
         return n == w.windowNumber || NSApp.window(withWindowNumber: n) != nil
+    }
+
+    /// How far in from the picture's edge another app's window lies over it, on the pointer's way in
+    /// (looked at every 2 points from the edge to where the pointer is now)
+    private static func covered(from edge: CGPoint, to p: CGPoint, of w: NSWindow) -> CGFloat {
+        let len = hypot(p.x - edge.x, p.y - edge.y)
+        guard len > 0.5 else { return clear(at: edge, of: w) ? 0 : 1 }
+        var far: CGFloat = 0, d: CGFloat = 0
+        while d <= len {
+            let q = CGPoint(x: edge.x + (p.x - edge.x) * d / len, y: edge.y + (p.y - edge.y) * d / len)
+            if !clear(at: q, of: w) { far = d + 2 }
+            d += 2
+        }
+        return far
     }
 
     /// The pointer is in: the PC is controlled from here on. From another app, this one comes to the front first.
@@ -903,12 +1071,26 @@ final class InputCapture {
         let m = MouseAuto.shared
         guard let zone, m.mayExit(zone), buttonsDown.isEmpty, let w = window else { return }
         if m.needsCommand(zone), !NSEvent.modifierFlags.contains(.command) { return }
-        let sides = screenSides(box)
+        // (full screen beside another screen: it leaves by the screen's edge, at the pointer's place along it)
+        let outer = edgeBox(box)
+        let onEdge = outer == box ? vp : CGPoint(x: most.1 == 0 ? outer.minX : most.1 == 1 ? outer.maxX : vp.x,
+                                                 y: most.1 == 2 ? outer.minY : most.1 == 3 ? outer.maxY : vp.y)
+        let sides = screenSides(outer)
         let screenEdge = most.1 == 0 ? sides.left : most.1 == 1 ? sides.right : most.1 == 2 ? sides.bottom : sides.top
+        // Is there anywhere to go, past this edge? A window lying against the side of the screen has
+        // nothing there (unless another screen goes on): no going out that way, and no glass. Otherwise
+        // the pointer "left", was still on the picture's edge, came in again at the next move, and so on.
+        // (Full screen is all screen edges and the pointer still has to get out, so there it stays as it was.)
+        let room = Self.room(most.1, from: onEdge)
+        if fullKind() == 0 || outer != box, room < Self.roomNeeded {
+            if pushZone == zone, push > 0 { push = 0; pushZone = nil; bulge.relax() }
+            return
+        }
+        let stays = room < Self.roomNeeded   // the Mac's pointer stays on the edge (there is nothing past it)
         let now = CACurrentMediaTime()
         if !m.pushToExit(zone) {
-            bulge.show(over: w, zone: zone, at: vp, box: box, atScreenEdge: screenEdge, amount: 0.6)
-            leave(zone, box, screenEdge)
+            bulge.show(over: w, zone: zone, at: onEdge, box: outer, atScreenEdge: screenEdge, amount: 0.6)
+            leave(zone, outer, stays)
             return
         }
         if pushZone != zone || push == 0 { push = 0; pushBegan = now }
@@ -916,8 +1098,8 @@ final class InputCapture {
         pushAt = now
         push += min(most.0, 26)   // (one hard flick is not a push: it has to be kept up)
         let need = max(m.exitPush, 10)
-        bulge.show(over: w, zone: zone, at: vp, box: box, atScreenEdge: screenEdge, amount: min(1, push / need))
-        if push >= need, now - pushBegan > 0.14 { leave(zone, box, screenEdge) }
+        bulge.show(over: w, zone: zone, at: onEdge, box: outer, atScreenEdge: screenEdge, amount: min(1, push / need))
+        if push >= need, now - pushBegan > 0.14 { leave(zone, outer, stays) }
     }
 
     /// Out by this edge: the Mac's pointer is just past it (on it, if it is the screen's own)
@@ -940,6 +1122,14 @@ final class InputCapture {
         }
         release()
         wasInside = false
+    }
+
+    /// A click on the picture while the window was not the key one yet: controlling the PC begins when it is
+    private var captureWhenKey = 0.0
+    private func capturePending() {
+        guard captureWhenKey > 0, CACurrentMediaTime() - captureWhenKey < 0.6, let w = window, w.isKeyWindow else { return }
+        captureWhenKey = 0
+        if !captured { capture() }
     }
 
     private func noteNonModifierPress(_ flags: NSEvent.ModifierFlags) {
@@ -982,7 +1172,22 @@ final class InputCapture {
             // A click inside the video area starts controlling the PC
             if e.type == .leftMouseDown, e.window === window,
                let v = window?.contentView, v.bounds.contains(v.convert(e.locationInWindow, from: nil)) {
-                switch clickFilter?(e) ?? .capture {
+                let use = clickFilter?(e) ?? .capture
+                // A click kept from AppKit here (it closed a panel, or starts controlling the PC) never
+                // reaches the window. If it is the click that brought the app to the front, the window
+                // then never became the key window (and asking for it by hand did nothing), so the pointer
+                // could not go in by itself any more ("마우스 자동 전환") until the title bar was clicked.
+                // Such a click goes on to AppKit, which makes the window the key one and does no more with
+                // it; if it was to start controlling the PC, that begins once the window is the key one.
+                if use != .app, let w = window, !w.isKeyWindow {
+                    if use == .capture, e.clickCount == 1 {
+                        captureWhenKey = CACurrentMediaTime()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.capturePending() }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.capturePending() }
+                    }
+                    return e
+                }
+                switch use {
                 case .capture: if e.clickCount == 1 { capture(); return nil }
                 case .app: return e
                 case .swallow: return nil
@@ -1085,6 +1290,72 @@ final class FunctionKeys {
     func off() {
         refs.forEach { UnregisterEventHotKey($0) }
         refs.removeAll()
+    }
+}
+
+// MARK: - The top row of keys as F1–F12 while controlling the PC ("F1~F12를 PC로 보내기")
+
+/// With "F1, F2 등의 키를 표준 기능 키로 사용" off (as macOS comes), the keyboard driver turns the top row
+/// into brightness, Mission Control, volume, … before any app sees a key. On the Mac's own keyboard fn gives
+/// the F key back; a keyboard plugged in has no fn that macOS knows, so its F keys never reach the PC at all.
+/// With the option on, that setting of macOS is switched to "function keys" while the PC is controlled, and
+/// put back the moment control ends (the same switch System Settings turns; it needs no permission).
+final class FnKeyMode {
+    static let shared = FnKeyMode()
+    /// The option, as the phone says it
+    var wanted = false { didSet { if !wanted { end() } } }
+    private var before: UInt32?
+    private static let heldKey = "fnKeyModeHeld"
+
+    private init() {
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.end()
+        }
+    }
+
+    private static func with<T>(_ body: (io_connect_t) -> T?) -> T? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(kIOHIDSystemClass))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var connect: io_connect_t = 0
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connect) == KERN_SUCCESS else { return nil }
+        defer { IOServiceClose(connect) }
+        return body(connect)
+    }
+    private static func read() -> UInt32? {
+        with { c in
+            var v: UInt32 = 0
+            var n: IOByteCount = 0
+            let ok = IOHIDGetParameter(c, kIOHIDFKeyModeKey as CFString, IOByteCount(MemoryLayout<UInt32>.size), &v, &n) == KERN_SUCCESS
+            return ok ? v : nil
+        }
+    }
+    @discardableResult private static func write(_ v: UInt32) -> Bool {
+        with { c in
+            var v = v
+            return IOHIDSetParameter(c, kIOHIDFKeyModeKey as CFString, &v, IOByteCount(MemoryLayout<UInt32>.size)) == KERN_SUCCESS
+        } ?? false
+    }
+
+    /// Control of the PC begins
+    func begin() {
+        guard wanted, before == nil, let now = Self.read(), now == 0 else { return }
+        guard Self.write(1) else { return }
+        before = now
+        UserDefaults.standard.set(true, forKey: Self.heldKey)
+    }
+    /// Control ends (or the option was turned off, or the app quits)
+    func end() {
+        guard let b = before else { return }
+        before = nil
+        Self.write(b)
+        UserDefaults.standard.removeObject(forKey: Self.heldKey)
+    }
+    /// At launch: the app went down the last time while it held the keys (it could not put them back)
+    static func recover() {
+        guard UserDefaults.standard.bool(forKey: heldKey) else { return }
+        write(0)
+        UserDefaults.standard.removeObject(forKey: heldKey)
     }
 }
 

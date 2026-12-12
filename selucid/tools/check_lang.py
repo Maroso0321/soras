@@ -85,6 +85,9 @@ def main(folder):
         for number, line in enumerate(open(os.path.join(folder, table), encoding='utf-8'), 1):
             pair = literals(line)
             if len(pair) >= 2:
+                if pair[0][2] in english:
+                    # (a Swift dictionary literal with the same key twice stops the app as it starts)
+                    problems.append(f'{table}:{number}: "{pair[0][2]}" is in the table twice (first at line {english[pair[0][2]][1]}): the app would not start')
                 english[pair[0][2]] = (pair[1][2], number)
         for key, where in sorted(used.items(), key=lambda kv: kv[1]):
             if not HANGUL.search(key):

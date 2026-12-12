@@ -8,6 +8,7 @@ import AppKit
 import Combine
 import AVFoundation
 import CoreMedia
+import VideoToolbox
 import Darwin
 
 let PORT: UInt16 = PORT_BASE
@@ -142,8 +143,12 @@ final class Receiver {
     var currentSize = (0, 0)
     var onSize: ((Int, Int) -> Void)?
     var lastFps = 0, lastMbps = 0.0, hdr = false
-    /// "AV1 10bit" etc., from the stream's sequence header
+    /// "AV1 10bit", "HEVC 10bit", "H.264 8bit": from the stream's own headers
     var codec = ""
+    /// Which codec the phone says it is passing on (the flags of each unit): 0 AV1, 1 H.264, 2 HEVC
+    private var wire = 0
+    /// H.264 / HEVC: the parameter sets as last sent, by NAL unit type (SPS 7, PPS 8 / VPS 32, SPS 33, PPS 34)
+    private var sets: [Int: [UInt8]] = [:]
     /// Average size of a frame and the longest wait between two frames, over the last second
     var lastFrameBytes = 0, lastGapMs = 0.0
     private var gapMax = 0.0
@@ -235,9 +240,16 @@ final class Receiver {
                 let len = Int(hdr[0]) << 24 | Int(hdr[1]) << 16 | Int(hdr[2]) << 8 | Int(hdr[3])
                 guard len > 0, len < 64 << 20, let data = readFully(fd, len) else { break }
                 let isIdr = hdr[4] & 1 == 1
+                // (another codec than before, after the stream was started again with it: all is new)
+                let kind = min(Int(hdr[4] >> 1) & 3, 2)
+                if kind != wire {
+                    wire = kind
+                    format = nil; lastSeqHeader = []; sets = [:]
+                    needIdr = true
+                }
                 if needIdr && !isIdr { continue }
                 needIdr = false
-                if !handle(data) { break } // decoder failure: reconnect to force an IDR
+                if !handle(data, codec: kind) { break } // decoder failure: reconnect to force an IDR
             }
             fdNow = -1
             close(fd)
@@ -246,11 +258,13 @@ final class Receiver {
         }
     }
 
-    func handle(_ data: [UInt8]) -> Bool {
+    /// One unit from the phone, as the PC sent it. codec: 0 AV1 (OBUs), 1 H.264, 2 HEVC (both Annex B)
+    func handle(_ data: [UInt8], codec kind: Int = 0) -> Bool {
         frames += 1; bytes += data.count
         let now = CACurrentMediaTime()
         if lastFrameAt > 0 { gapMax = max(gapMax, now - lastFrameAt) }
         lastFrameAt = now
+        if kind != 0 { wire = kind; return handleNals(data) }
         var tu: [UInt8] = []; tu.reserveCapacity(data.count)
         for o in splitOBUs(data) {
             if o.type == 2 { continue } // temporal delimiter
@@ -264,7 +278,94 @@ final class Receiver {
             tu.append(contentsOf: o.whole)
         }
         guard let fmt = format, !tu.isEmpty else { return true }
+        return show(tu, fmt)
+    }
 
+    /// H.264 / HEVC. The PC sends NAL units with start codes between them (Annex B); the Mac's decoder wants
+    /// each with its length before it, and the parameter sets (which come as units of their own before a
+    /// key frame's picture) apart, as the format's description.
+    private func handleNals(_ data: [UInt8]) -> Bool {
+        var sample: [UInt8] = []; sample.reserveCapacity(data.count + 16)
+        var changed = false
+        for r in Self.splitAnnexB(data) {
+            let first = data[r.lowerBound]
+            let type = wire == 1 ? Int(first & 0x1F) : Int((first >> 1) & 0x3F)
+            if wire == 1 ? (type == 7 || type == 8) : (type >= 32 && type <= 34) {
+                let set = Array(data[r])
+                if sets[type] != set { sets[type] = set; changed = true }
+                continue
+            }
+            if wire == 1 ? type == 9 : type == 35 { continue }   // access unit delimiter
+            let n = r.count
+            sample += [UInt8(truncatingIfNeeded: n >> 24), UInt8(truncatingIfNeeded: n >> 16), UInt8(truncatingIfNeeded: n >> 8), UInt8(truncatingIfNeeded: n)]
+            sample += data[r]
+        }
+        if changed || format == nil { makeNalFormat() }
+        guard let fmt = format, !sample.isEmpty else { return true }
+        return show(sample, fmt)
+    }
+
+    /// Where the NAL units are in Annex B data (without their start codes, and the zeros before those)
+    static func splitAnnexB(_ d: [UInt8]) -> [Range<Int>] {
+        var out: [Range<Int>] = []
+        let n = d.count
+        var start = -1, i = 0
+        d.withUnsafeBufferPointer { p in
+            while i + 2 < n {
+                if p[i + 2] > 1 { i += 3; continue }           // (no start code can end here or just after)
+                if p[i] == 0, p[i + 1] == 0, p[i + 2] == 1 {
+                    if start >= 0 {
+                        var end = i
+                        while end > start, p[end - 1] == 0 { end -= 1 }
+                        if end > start { out.append(start..<end) }
+                    }
+                    start = i + 3
+                    i += 3
+                } else {
+                    i += 1
+                }
+            }
+        }
+        if start >= 0, start < n { out.append(start..<n) }
+        return out
+    }
+
+    private func makeNalFormat() {
+        let need = wire == 1 ? [7, 8] : [32, 33, 34]
+        let parts = need.compactMap { sets[$0] }
+        guard parts.count == need.count else { return }
+        let datas = parts.map { NSData(bytes: $0, length: $0.count) }
+        var pointers = datas.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
+        var sizes = datas.map { $0.length }
+        var f: CMFormatDescription?
+        let st: OSStatus
+        if wire == 1 {
+            st = CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2, parameterSetPointers: &pointers,
+                                                                     parameterSetSizes: &sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &f)
+        } else {
+            st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: 3, parameterSetPointers: &pointers,
+                                                                     parameterSetSizes: &sizes, nalUnitHeaderLength: 4, extensions: nil,
+                                                                     formatDescriptionOut: &f)
+        }
+        withExtendedLifetime(datas) {}
+        guard st == noErr, let f else { NSLog("Selucid: parameter sets not taken (\(st))"); return }
+        let dim = CMVideoFormatDescriptionGetDimensions(f)
+        let transfer = CMFormatDescriptionGetExtension(f, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+        hdr = transfer == (kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String) || transfer == (kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG as String)
+        let bits = (CMFormatDescriptionGetExtension(f, extensionKey: kCMFormatDescriptionExtension_BitsPerComponent) as? NSNumber)?.intValue
+        codec = (wire == 1 ? "H.264" : "HEVC") + " " + (bits.map { "\($0)bit" } ?? (hdr ? "10bit" : "8bit"))
+        let w = Int(dim.width), h = Int(dim.height)
+        if currentSize != (w, h) {
+            currentSize = (w, h)
+            let cb = onSize
+            DispatchQueue.main.async { cb?(w, h) }
+        }
+        NSLog("Selucid: format \(codec) \(w)x\(h) hdr=\(hdr)")
+        format = f
+    }
+
+    /// One picture's data, as the decoder wants it, onto the layer at once
+    private func show(_ tu: [UInt8], _ fmt: CMVideoFormatDescription) -> Bool {
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: tu.count,
                                                  blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
@@ -798,10 +899,30 @@ final class AppDelegate: NSObject, NSWindowDelegate {
     private var stagePoll: Timer?
     private var stageWatch: AnyCancellable?
     private var pictureSee: SeeThrough?
+    /// The user has dragged a window while it was on the glass (starting, ending, starting again): from then
+    /// on it is not taken anywhere by itself; it only takes the size it should have, where it was put
+    private var stageUserMoved = false
+    /// The window that is on its way somewhere with the glass, where to, and what comes after
+    private var stageGoal: (window: NSWindow, target: NSRect, done: () -> Void)?
+    private var stageDragWatch: NSObjectProtocol?
+    private var stageDragPoll: Timer?
     /// The picture window is on its way out (leavePicture)
     private var leaving = false
     /// Half the screen in pixels, as last told to the phone
     private var toldSplit = (0, 0)
+    /// For the phone's "split screen": how large half of the screen is that the stream is on, or will be on
+    /// (the window that is to be seen; a hidden picture window may still be on the screen of the last time)
+    private func tellSplit(always: Bool = false) {
+        guard InputSender.shared.v2 else { return }
+        let shown = window?.isVisible == true ? window : nil
+        if let v = shown as? VideoWindow, v.covering || v.styleMask.contains(.fullScreen) { return }
+        guard let scr = shown?.screen ?? browseWindow?.screen ?? NSScreen.main else { return }
+        let px = PanelLink.splitPixels(on: scr)
+        if always || px != toldSplit {
+            toldSplit = px
+            InputSender.shared.sendSplit(mode: 255, width: px.0, height: px.1)
+        }
+    }
     /// The stream is being started again with other settings, behind the glass (restartBegan): what is known so far
     private var restarting = false
     private var restartResult: Bool?
@@ -857,15 +978,11 @@ final class AppDelegate: NSObject, NSWindowDelegate {
                 (self.window as? VideoWindow)?.reconsiderFullScreen()
             }
             self.watch.gotConfig = true
+            FnKeyMode.shared.wanted = cfg.fnKeys
+            // (what this Mac can play: one before M3 has no AV1 decoder, and the phone then asks the PC for HEVC)
+            InputSender.shared.sendCaps(av1: VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1))
             // (for the phone's own "split screen" setting: it has to know before a stream is started)
-            if cfg.v2, let scr = self.window?.screen ?? self.browseWindow?.screen ?? NSScreen.main,
-               !(self.window?.styleMask.contains(.fullScreen) ?? false), !((self.window as? VideoWindow)?.covering ?? false) {
-                let px = PanelLink.splitPixels(on: scr)
-                if px != self.toldSplit {
-                    self.toldSplit = px
-                    InputSender.shared.sendSplit(mode: 255, width: px.0, height: px.1)
-                }
-            }
+            if cfg.v2 { self.tellSplit() }
             self.panel?.onConfig(cfg)
             self.streamingChanged(cfg.streaming)
         }
@@ -882,8 +999,11 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             InputSender.shared.sendSettings(request)
             return true
         }
-        browse.send = { request in
+        browse.send = { [weak self] request in
             guard InputSender.shared.linked else { return false }
+            // a stream is asked for: the phone is told how large half of the screen it will be on is (it may
+            // be another screen than the last time: a monitor plugged in since), before it starts
+            if (request["op"] as? String) == "start" { self?.tellSplit(always: true) }
             InputSender.shared.sendBrowse(request)
             return true
         }
@@ -932,6 +1052,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
                 link = LauncherLink(model: p.name, wireless: false, cable: p.speed, problem: LauncherLink.debuggingOff)
             }
             if let self { let s = self.adbPhoneState(devices: devices, onCable: onCable); if self.launcherModel.adbPhone != s { self.launcherModel.adbPhone = s } }
+            UpdateCheck.shared.readPhone(serial: d?.serial ?? "")
             if self?.launcherModel.link != link { self?.launcherModel.link = link }
             if self?.browse.link != link { self?.browse.link = link }
         }
@@ -950,8 +1071,13 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         launcherModel.leaving = false
         launcherModel.leavingDark = true
         launcherModel.linkShown = false   // the window comes at its plain size; the strip follows once it is there
+        // a newer Soras (at most once a day), and the phone app's version read again (it may have been updated)
+        UpdateCheck.shared.check(force: false)
+        UpdateCheck.shared.forgetPhone()
+        if let serial = scrcpy.devices.first(where: { $0.ready })?.serial { UpdateCheck.shared.readPhone(serial: serial) }
         InputSender.shared.enabled = true
         NSApp.mainMenu = menuBar.build(mode: .start)
+        PlainSettings.shared.close()
         if !PREVIEW { watch.start() }
         scrcpy.watch(true)   // the scrcpy card shows whether a phone is there
         // "start by itself" is on: give the phone a moment before the first screen is drawn at all,
@@ -1282,6 +1408,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         mode = .browse
         InputSender.shared.enabled = true
         NSApp.mainMenu = menuBar.build(mode: .browse)
+        PlainSettings.shared.close()
         if !PREVIEW { watch.start() }
         scrcpy.watch(true)   // how the phone is plugged in (the phone card at the bottom of the sidebar)
         browse.streamLive = phoneStreaming
@@ -1318,13 +1445,15 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             }, completionHandler: { [weak self] in
                 (w as? PhoneBrowseWindow)?.unconstrained = false
                 guard let self, self.mode == .browse, self.browseWindow === w else { covered?(); return }
+                // (the glass is this window's now: the picture window, whose it was, is about to go)
+                self.tieStage(to: w)
                 covered?()
                 w.makeKeyAndOrderFront(nil)
                 let s = self.stage
                 s?.light.radius = GlassStage.radius
                 // the glass (its colour gone by now: grey drops) goes to where the computers' window belongs;
                 // only there does what is on that window come in, as the glass fades
-                FrameSpring.run(w, to: home, response: 0.7, damping: 0.86, with: s.map { [$0] } ?? []) { [weak self] in
+                self.stageSpring(w, to: home) { [weak self] in
                     guard let self, self.mode == .browse, self.browseWindow === w else { self?.dropStage(); return }
                     self.settleBrowse(on: s)
                 }
@@ -1445,9 +1574,12 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         let s = GlassStage(frame: w.frame)
         stage = s
         stageMoved = false
+        stageUserMoved = false
+        stageGoal = nil
         s.light.radius = w.covering ? 0 : GlassStage.radius
-        s.light.flood(PictureColour.of(view.videoLayer) ?? GlassLight.grey)
+        s.light.flood(PictureColour.tones(of: view.videoLayer) ?? .grey)
         s.show(under: w)
+        tieStage(to: w)
         let see = SeeThrough(w)
         let began = CACurrentMediaTime()
         // back to the computers' window, which as glass with the pill on it takes the picture window's place
@@ -1507,8 +1639,11 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             let s = GlassStage(frame: w.frame)
             self.stage = s
             self.stageMoved = false
-            s.light.flood(PictureColour.of(self.view.videoLayer) ?? GlassLight.grey)
+            self.stageUserMoved = false
+            self.stageGoal = nil
+            s.light.flood(PictureColour.tones(of: self.view.videoLayer) ?? .grey)
             s.show(under: w)
+            self.tieStage(to: w)
             let see = SeeThrough(w)
             Fade.window(w, to: 0, 0.7) { [weak self] in
                 see.restore()
@@ -1591,6 +1726,60 @@ final class AppDelegate: NSObject, NSWindowDelegate {
 
     // MARK: the glass between the computers and the picture (glass_stage.swift)
 
+    /// The glass belongs to this window from now on: it lies just under it and goes wherever the window is
+    /// dragged. (They were two windows that knew nothing of each other: dragging the one with the pill on it
+    /// left the glass behind.) nil: it belongs to none.
+    private func tieStage(to w: NSWindow?) {
+        guard let s = stage else { return }
+        if let p = s.parent, p !== w { p.removeChildWindow(s) }
+        if let w, s.parent !== w, w.isVisible, s.isVisible { w.addChildWindow(s, ordered: .below) }
+        watchStageDrags()
+    }
+    /// A window is dragged by hand while the glass is up: whatever was taking it somewhere lets go of it at
+    /// once, and when the hand lets go it only takes its size, where it is now.
+    private func watchStageDrags() {
+        guard stageDragWatch == nil else { return }
+        stageDragWatch = NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self, self.stage != nil, let w = n.object as? NSWindow, w === self.browseWindow || w === self.window,
+                  NSEvent.pressedMouseButtons & 1 != 0 else { return }
+            self.stageUserMoved = true
+            guard let goal = self.stageGoal, self.stageDragPoll == nil else { return }
+            FrameSpring.stop(goal.window)
+            self.stageWaitForHand()
+        }
+    }
+    /// The window is in the user's hand: it goes on (to its size, where it was put) when the hand lets go
+    private func stageWaitForHand() {
+        stageDragPoll?.invalidate()
+        stageDragPoll = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] t in
+            guard let self, self.stage != nil, let goal = self.stageGoal else { t.invalidate(); self?.stageDragPoll = nil; return }
+            guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+            t.invalidate()
+            self.stageDragPoll = nil
+            self.stageSpring(goal.window, to: goal.target, done: goal.done)
+        }
+    }
+    /// A window goes somewhere with the glass under it. Once the user has dragged it, it keeps to where it
+    /// was put and only takes that size (kept on its screen).
+    private func stageSpring(_ w: NSWindow, to target: NSRect, done: @escaping () -> Void) {
+        var to = target
+        if stageUserMoved {
+            to = NSRect(x: (w.frame.midX - target.width / 2).rounded(), y: (w.frame.midY - target.height / 2).rounded(),
+                        width: target.width, height: target.height)
+            if let v = (w.screen ?? NSScreen.main)?.visibleFrame {
+                to.origin.x = min(max(to.minX, v.minX), max(v.maxX - to.width, v.minX))
+                to.origin.y = min(max(to.minY, v.minY), max(v.maxY - to.height, v.minY))
+            }
+        }
+        stageGoal = (w, target, done)
+        // (still being dragged: not now, the two would pull against each other)
+        if stageUserMoved, NSEvent.pressedMouseButtons & 1 != 0 { stageWaitForHand(); return }
+        FrameSpring.run(w, to: to, response: 0.7, damping: 0.86, with: stage.map { [$0] } ?? []) { [weak self] in
+            self?.stageGoal = nil
+            done()
+        }
+    }
+
     /// What is on the computers' window fades away and it is glass (the pill flies up on it); the glass then
     /// goes to the middle of the screen and the stream is waited for there
     private func beginStage() {
@@ -1602,9 +1791,18 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         stageMoved = false
         browseSettings.open = nil
         browse.pillSize = CGSize(width: max(chromeModel.pillWidth, 240), height: 38)
+        stageUserMoved = false
+        stageGoal = nil
         s.show(under: from, fade: 0.3)
+        tieStage(to: from)
         stageSee = SeeThrough(from)
         browse.fly(true)
+        // while the session is being fetched, the bar of glass along the top is there (it slides up and away
+        // when the picture comes)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2 * SLOW) { [weak self] in
+            guard let self, self.stage === s, self.browse.launching else { return }
+            self.browse.showLoadingBar(true)
+        }
         // the start that does not come after all (the phone says so, or nothing is heard): back
         stageWatch = browse.$starting.dropFirst().sink { [weak self] now in
             guard now == nil else { return }
@@ -1617,7 +1815,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             guard let self, self.stage === s else { return }
             // (a split picture waits where it will be: the left half of the screen)
             let place = (self.lastConfig?.split ?? 0) != 0 ? PanelLink.splitFrame(on: scr) : GlassStage.place(on: scr)
-            FrameSpring.run(from, to: place, response: 0.7, damping: 0.86, with: [s]) { [weak self] in
+            self.stageSpring(from, to: place) { [weak self] in
                 guard let self, self.stage === s else { return }
                 self.stageMoved = true
             }
@@ -1629,7 +1827,8 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         guard let s = stage, let from = browseWindow else { dropStage(); return }
         stagePoll?.invalidate(); stagePoll = nil
         stageWatch = nil
-        FrameSpring.run(from, to: stageHome, response: 0.7, damping: 0.86, with: [s]) { [weak self] in
+        browse.showLoadingBar(false)
+        stageSpring(from, to: stageHome) { [weak self] in
             guard let self, self.stage === s else { return }
             self.settleBrowse(on: s)
         }
@@ -1650,6 +1849,11 @@ final class AppDelegate: NSObject, NSWindowDelegate {
     private func dropStage() {
         stagePoll?.invalidate(); stagePoll = nil
         stageWatch = nil
+        stageDragPoll?.invalidate(); stageDragPoll = nil
+        stageGoal = nil
+        tieStage(to: nil)
+        if let b = browseWindow, let p = b.parent { p.removeChildWindow(b) }
+        if browse.loadingBar { browse.loadingBar = false }
         // (left half way: the computers' window is itself again, where it was)
         if stageSee != nil, browse.launching, let w = browseWindow {
             w.setFrame(stageHome, display: false)
@@ -1661,6 +1865,7 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         if let w = window, mode == .phone || !w.isVisible { w.alphaValue = 1 }
         stage?.orderOut(nil); stage = nil
         stageMoved = false
+        stageUserMoved = false
         leaving = false
         restarting = false
     }
@@ -1696,38 +1901,69 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         // a split picture's window is the left half of the screen, whatever shape the last picture had
         // (the new one may not have come yet, and "창 비율 고정" may be off)
         let splitMode = split ?? lastConfig?.split ?? 0
-        if splitMode != 0, let scr = s.screen ?? w.screen ?? NSScreen.main { target = PanelLink.splitFrame(on: scr) }
+        if splitMode != 0, !stageUserMoved, let scr = s.screen ?? w.screen ?? NSScreen.main { target = PanelLink.splitFrame(on: scr) }
+        // (the glass is let go of while the picture window is put on it: a window that moves takes what
+        // belongs to it along)
+        tieStage(to: nil)
         w.setFrame(target, display: true)
         let see = SeeThrough(w)
         pictureSee = see
         w.alphaValue = 0.02   // (on the screen, so that it has a picture, but not to be seen: not even its edge)
         w.makeKeyAndOrderFront(nil); w.makeFirstResponder(view)
-        var tries = 0
-        stagePoll = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] t in
+        // from here on it is the picture window that is dragged: the glass goes with it, and so does the
+        // computers' window (the pill on it), as long as it is there
+        tieStage(to: w)
+        if let from = browseWindow, from.isVisible, stageSee != nil, from.parent == nil { w.addChildWindow(from, ordered: .below) }
+        // The light takes the picture's colours, so it waits for a picture that can be trusted: the first
+        // ones of a stream are often not it (black while the PC's screen changes its resolution, a wallpaper
+        // that is still coming up, the last picture of the stream before). So: a picture that came since
+        // now, and whose colours have stayed the same for a moment (longer if it is black all over). A
+        // little later rather than in a wrong colour; never longer than a few seconds.
+        let began = CACurrentMediaTime()
+        var last: PictureTones?
+        var steadySince = began
+        stagePoll = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] t in
             guard let self, self.stage === s else { t.invalidate(); return }
-            tries += 1
-            let colour = PictureColour.of(self.view.videoLayer)
-            guard colour != nil || tries > 12 else { return }
+            let now = CACurrentMediaTime()
+            let fresh = (self.receiver?.lastFrameAt ?? 0) > began
+            let tones = PictureColour.tones(of: self.view.videoLayer)
+            if let tones {
+                if let l = last, l.differs(from: tones) < 0.05 {} else { steadySince = now }
+                last = tones
+            }
+            var ready = false
+            if let tones, fresh || now - began > 1.5 {
+                ready = now - steadySince >= (tones.dark ? 1.4 : 0.5) * SLOW
+            }
+            // (no picture at all for a while, or one that never rests: it goes on with what there is)
+            if !ready, now - began > (last == nil ? 1.5 : 3.2) { ready = true }
+            guard ready else { return }
             t.invalidate()
             self.stagePoll = nil
-            self.revealPicture(on: s, colour: colour ?? GlassLight.grey, see: see, target: target)
+            self.revealPicture(on: s, colour: last ?? .grey, see: see, target: target)
         }
     }
 
     /// A light of the picture's colour drops in the middle of the glass and spreads over it; only once it has
     /// does the picture come in on it, while the glass fades away (drawing in to the picture as it goes)
-    private func revealPicture(on s: GlassStage, colour: NSColor, see: SeeThrough, target: NSRect) {
+    private func revealPicture(on s: GlassStage, colour: PictureTones, see: SeeThrough, target: NSRect) {
         // the pill that flew up on the computers' window goes (the picture window's own shows once the picture is there)
         if let from = browseWindow, from.isVisible, stageSee != nil {
             let home = stageHome
             let browseSee = stageSee
             stageSee = nil
-            Fade.window(from, to: 0, 0.35) { [weak self] in
-                from.orderOut(nil)
-                browseSee?.restore()
-                from.setFrame(home, display: false)
-                from.alphaValue = 1
-                self?.browse.setLaunching(false)
+            // the bar of glass along the top slides up and away, then the rest of that window goes
+            let bar = browse.loadingBar
+            browse.showLoadingBar(false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + (bar && !GlassStage.reduced ? 0.22 * SLOW : 0)) { [weak self] in
+                Fade.window(from, to: 0, 0.35) { [weak self] in
+                    from.parent?.removeChildWindow(from)
+                    from.orderOut(nil)
+                    browseSee?.restore()
+                    from.setFrame(home, display: false)
+                    from.alphaValue = 1
+                    self?.browse.setLaunching(false)
+                }
             }
         }
         s.light.drop(colour) { [weak self] in
@@ -1738,7 +1974,10 @@ final class AppDelegate: NSObject, NSWindowDelegate {
                 s.leave(0.8) { [weak self] in
                     see.restore()
                     self?.pictureSee = nil
-                    if self?.stage === s { self?.stage = nil; self?.stageMoved = false }
+                    if self?.stage === s { self?.stage = nil; self?.stageMoved = false; self?.stageUserMoved = false; self?.stageGoal = nil }
+                    // "창 비율 고정": the window was placed for the shape the phone said; the picture that came
+                    // may have another (bars beside it then): now that the glass is gone it takes the picture's
+                    self?.refitToShape()
                     self?.chrome?.flashPill()
                 }
             }
@@ -1773,7 +2012,6 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         window.contentView = view
         window.delegate = self
         (window as! VideoWindow).hideSystemTitleBar()
-        window.contentMinSize = NSSize(width: 520, height: 300)
         applyShapeLock()
         chromeModel.shapeLockChanged = { [weak self] on in self?.shapeLockChanged(on) }
         window.collectionBehavior = [.fullScreenPrimary]
@@ -1791,8 +2029,16 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         receiver = Receiver(layer: view.videoLayer)
         receiver.onSize = { [weak self, weak view] w, h in
             guard let self, let view, w > 0, h > 0 else { return }
+            let before = view.streamSize
             view.streamSize = CGSize(width: w, height: h)
             self.applyShapeLock()
+            // "창 비율 고정": the picture came back in another shape (another resolution was picked): the
+            // window takes that shape too, instead of keeping the old one with bars beside the picture
+            // (also checked when the shape seems the same: the window may have been placed for a shape the
+            // phone said before, which the picture then did not have. While the glass of a start is up,
+            // the check waits until it has gone: revealPicture)
+            _ = before
+            if self.didInitialSize { self.refitToShape() }
             (self.window as? VideoWindow)?.reconsiderFullScreen()
             if !self.didInitialSize {   // only once per app launch, not after a stream restart
                 self.didInitialSize = true
@@ -1829,7 +2075,14 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         }
         input.chromeBusy = { [weak self] in
             guard let self else { return false }
-            return self.chromeModel.expanded || self.chromeModel.confirmEnd || self.chromeModel.pillShown || self.stage != nil
+            if self.chromeModel.expanded || self.chromeModel.confirmEnd || self.chromeModel.pillShown || self.stage != nil { return true }
+            // (the pointer is on the window's buttons: it is there for them, not on its way in to the PC)
+            if self.chromeModel.barShown, let w = self.window {
+                let q = self.view.convert(w.mouseLocationOutsideOfEventStream, from: nil)
+                let p = CGPoint(x: q.x, y: self.view.isFlipped ? q.y : self.view.bounds.height - q.y)
+                if self.chromeModel.barFrame.insetBy(dx: -8, dy: -8).contains(p) { return true }
+            }
+            return false
         }
         InputSender.shared.onStats = { [weak self] st in self?.phone = st }
         InputSender.shared.onRumble = { [weak self] t, n, a, b in self?.gamepads.rumble(type: t, number: n, a: a, b: b) }
@@ -1961,8 +2214,99 @@ final class AppDelegate: NSObject, NSWindowDelegate {
             case .fullscreen: w.toggleFullScreen(nil)
             }
         }
+        chromeModel.windowTile = { [weak self] t in self?.tile(t) }
+        chromeModel.openPlainSettings = { [weak self] in
+            guard let self, self.mode == .phone else { return }
+            PlainSettings.shared.show(self.chromeModel)
+        }
+        // the settings leave the pill (or come back to it): the menu bar gets its "설정" menu (or loses it)
+        chromeModel.pillSettingsChanged = { [weak self] _ in
+            guard let self, self.mode == .phone else { return }
+            NSApp.mainMenu = self.menuBar.build(mode: .phone)
+        }
+        chromeModel.pillSettingsMove = { [weak self] on in self?.moveSettings(toPill: on) ?? false }
         (window as! VideoWindow).onCoveringChanged = { [weak self] in self?.windowModeChanged() }
         windowModeChanged()
+    }
+
+    /// "설정을 메뉴 막대로 옮기기" and back, shown. Out: what is open under the pill closes, the two buttons
+    /// slip out of the pill and fly up to the menu bar's "설정" as a drop of glass while the pill wobbles
+    /// narrower, the pill draws back to its small handle, and the "설정" menu drops open to show where they
+    /// went. Back: the drop comes down from "설정" into the handle, the pill opens, and the two buttons grow
+    /// back into it (it wobbles wider). False: not shown (no window to show it on, "동작 줄이기").
+    private func moveSettings(toPill on: Bool) -> Bool {
+        let m = chromeModel
+        guard mode == .phone, !GlassStage.reduced, let w = window as? VideoWindow, w.isVisible, !w.isMiniaturized,
+              w.alphaValue > 0.5, stage == nil, !input.captured else { return false }
+        let scr = w.screen ?? NSScreen.main
+        // a place in the picture view (from its top left) -> on the screen
+        let onScreen = { (r: CGRect) -> NSRect in
+            let f = w.frame
+            return NSRect(x: f.minX + r.minX, y: f.maxY - r.maxY, width: r.width, height: r.height)
+        }
+        // the small handle the pill draws back to (and grows out of)
+        let handle = { () -> NSRect in
+            let f = w.frame
+            return NSRect(x: f.midX - 27, y: f.maxY - m.topInset - 6 - 16, width: 54, height: 20)
+        }
+        let inTitle = { (r: NSRect) -> NSRect in NSRect(x: r.midX - 18, y: r.midY - 9, width: 36, height: 18) }
+        m.settingsMoving = true
+        if !on {
+            // 1. what is open closes (as it always closes), with the pill kept out
+            let wasOpen = m.open != nil || m.soundOpen || m.page != .root
+            chrome.holdPill()
+            if wasOpen { m.collapse() }
+            m.settlePillSettings(false)   // (the menu bar has its "설정" from now: it finds its place meanwhile)
+            var tries = 0
+            let fly = { [weak self] in
+                guard let self else { return }
+                // 2. the two buttons leave the pill; the drop takes them up to "설정"
+                let from = m.iconsFrame.width > 4 && m.pillShown ? onScreen(m.iconsFrame.insetBy(dx: -3, dy: 0)) : handle()
+                let title = self.menuBar.settingsTitle(on: scr).rect
+                m.showIcons(false)
+                PillFlight.run(from: from, to: inTitle(title)) { [weak self] in
+                    // 3. the pill draws back to its handle, and 4. the menu shows itself
+                    m.settingsMoving = false
+                    m.collapse(hidePill: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.32 * SLOW) { [weak self] in
+                        guard let self, self.mode == .phone, !m.pillSettings, NSApp.isActive else { return }
+                        self.menuBar.openSettingsMenu(on: scr)
+                    }
+                }
+            }
+            // (once the panel has closed, and the new menu has its place in the menu bar: asked for until it has)
+            Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] t in
+                tries += 1
+                guard let self else { t.invalidate(); return }
+                let ready = Double(tries) * 0.05 >= (wasOpen ? 0.34 * SLOW : 0.1)
+                guard ready, self.menuBar.settingsTitle(on: scr).exact || tries > 20 else { return }
+                t.invalidate()
+                fly()
+            }
+        } else {
+            // (where "설정" is, asked before the menu goes)
+            let title = menuBar.settingsTitle(on: scr).rect
+            PlainSettings.shared.close()
+            w.makeKeyAndOrderFront(nil)
+            m.settlePillSettings(true)
+            let shown = m.pillShown
+            let to = shown ? onScreen(m.blockFrame.width > 4 ? CGRect(x: m.blockFrame.maxX - 70, y: m.blockFrame.minY + 4, width: 58, height: 30) : .zero)
+                           : handle()
+            // 1. the drop comes down into the handle (or into the pill, if that is out)
+            PillFlight.run(from: inTitle(title), to: to, fadeIn: true) { [weak self] in
+                guard let self else { return }
+                // 2. the pill opens, and 3. the two buttons grow back into it
+                self.chrome.holdPill()
+                DispatchQueue.main.asyncAfter(deadline: .now() + (shown ? 0 : 0.26 * SLOW)) { [weak self] in
+                    m.showIcons(true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.3 * SLOW) { [weak self] in
+                        m.settingsMoving = false
+                        self?.chrome.letPillGo()
+                    }
+                }
+            }
+        }
+        return true
     }
 
     /// Window <-> full screen (either kind): tell the chrome where the top of the picture is
@@ -1970,6 +2314,10 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         guard let w = window as? VideoWindow else { return }
         let full = w.covering || w.styleMask.contains(.fullScreen)
         chromeModel.windowed = !full
+        // (macOS forgets a window's smallest size and its fixed shape when its style changes, as it does on
+        // the way into and out of the borderless full screen: after one visit there the window could be
+        // made any shape and far too small for the controls)
+        if !full { applyShapeLock() }
         chromeModel.topInset = w.covering ? (w.screen?.safeAreaInsets.top ?? 0) : 0
         chromeModel.notchSideWidth = w.covering ? (w.screen?.auxiliaryTopLeftArea?.width ?? 0) : 0
         chrome.reset()
@@ -2011,6 +2359,68 @@ final class AppDelegate: NSObject, NSWindowDelegate {
         guard let w = window else { return }
         if chromeModel.lockShape { w.contentAspectRatio = pictureShape }
         else { w.contentResizeIncrements = NSSize(width: 1, height: 1) }   // (takes the fixed shape off)
+        // never smaller than the pill and a panel under it need (set here: it is lost together with the shape)
+        let shape = pictureShape, minW = AppDelegate.windowMin.width
+        let minH = chromeModel.lockShape ? max(AppDelegate.windowMin.height, (minW * shape.height / shape.width).rounded(.up)) : AppDelegate.windowMin.height
+        w.contentMinSize = chromeModel.lockShape ? NSSize(width: max(minW, (minH * shape.width / shape.height).rounded(.up)), height: minH)
+                                                 : AppDelegate.windowMin
+    }
+    /// The narrowest and lowest the stream's window gets: the pill and the widest page (the phone app's
+    /// settings, 560 wide) fit in it, and what is taller than it scrolls
+    static let windowMin = NSSize(width: 600, height: 360)
+    /// The green button's menu: the window goes to a half of its screen, fills it, or to its middle. With
+    /// "창 비율 고정" on it keeps the picture's shape there (as large as fits, against the side it was sent to).
+    private func tile(_ t: WindowTile) {
+        guard let w = window as? VideoWindow, !w.covering, !w.coverMoving, !w.styleMask.contains(.fullScreen),
+              let scr = w.screen ?? NSScreen.main else { return }
+        if t == .fullScreen { w.toggleFullScreen(nil); return }
+        let v = scr.visibleFrame
+        var box = v
+        switch t {
+        case .left: box = NSRect(x: v.minX, y: v.minY, width: (v.width / 2).rounded(), height: v.height)
+        case .right: box = NSRect(x: v.minX + (v.width / 2).rounded(), y: v.minY, width: v.width - (v.width / 2).rounded(), height: v.height)
+        case .top: box = NSRect(x: v.minX, y: v.minY + (v.height / 2).rounded(), width: v.width, height: v.height - (v.height / 2).rounded())
+        case .bottom: box = NSRect(x: v.minX, y: v.minY, width: v.width, height: (v.height / 2).rounded())
+        case .center: box = NSRect(x: (v.midX - w.frame.width / 2).rounded(), y: (v.midY - w.frame.height / 2).rounded(),
+                                   width: w.frame.width, height: w.frame.height)
+        case .fill, .fullScreen: break
+        }
+        var target = box
+        if chromeModel.lockShape, t != .center {
+            let shape = pictureShape
+            target = GlassStage.fit(shape.width / shape.height, in: box)
+            switch t {
+            case .left: target.origin.x = box.minX
+            case .right: target.origin.x = box.maxX - target.width
+            case .top: target.origin.y = box.maxY - target.height
+            case .bottom: target.origin.y = box.minY
+            default: break
+            }
+        }
+        let least = w.contentMinSize
+        if target.width < least.width || target.height < least.height {
+            let k = max(least.width / target.width, least.height / target.height)
+            target.size = NSSize(width: (target.width * k).rounded(), height: (target.height * k).rounded())
+            if target.maxY > v.maxY { target.origin.y = v.maxY - target.height }
+        }
+        if GlassStage.reduced { w.setFrame(target, display: true) } else { FrameSpring.run(w, to: target, response: 0.45, damping: 0.86) {} }
+    }
+
+    /// The shape is fixed and the window is not in it (the picture's shape changed): it takes the shape,
+    /// around the same middle, no larger than it was
+    private func refitToShape() {
+        guard chromeModel.lockShape, let w = window as? VideoWindow, w.isVisible, !w.covering, !w.coverMoving,
+              !w.styleMask.contains(.fullScreen), stage == nil, (lastConfig?.split ?? 0) == 0 else { return }
+        let shape = pictureShape
+        var target = GlassStage.fit(shape.width / shape.height, in: w.frame)
+        let least = w.contentMinSize
+        if target.width < least.width || target.height < least.height {
+            let k = max(least.width / target.width, least.height / target.height)
+            target = NSRect(x: target.midX - target.width * k / 2, y: target.midY - target.height * k / 2,
+                            width: target.width * k, height: target.height * k)
+        }
+        guard abs(target.width - w.frame.width) > 2 || abs(target.height - w.frame.height) > 2 else { return }
+        if GlassStage.reduced { w.setFrame(target, display: true) } else { FrameSpring.run(w, to: target, response: 0.45, damping: 0.86) {} }
     }
     /// The switch was turned. On, with bars beside the picture: the bars are glass for a moment and draw in
     /// until the window is just the picture. Off: nothing to be seen (the window can now take any shape).
@@ -2060,6 +2470,7 @@ public func selucid_boot() {
     // One language for the whole app (lang.swift): with nothing picked yet it follows the Mac. Moonlight's
     // side reads the same "appLanguage" and sets its own "AppleLanguages" from it once it starts.
     let prefs = UserDefaults.standard
+    FnKeyMode.recover()
     if prefs.string(forKey: "appLanguage") == nil {
         prefs.set("System", forKey: "appLanguage")
     }

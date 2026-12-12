@@ -11,7 +11,7 @@
 set -e
 cd "$(dirname "$0")"
 APP=Soras.app   # (shown as Soras; inside it is still Selucid: bundle id app.selucid, program Selucid)
-VERSION=1.0.0
+VERSION=1.0.1
 LIB=libSelucidCore.dylib
 mkdir -p build
 # Xcode installed but not usable yet (its license has not been accepted): the Command Line Tools do the job
@@ -96,6 +96,9 @@ setkey CFBundleDisplayName Soras
 setkey CFBundleIconFile Selucid
 setkey CFBundleShortVersionString $VERSION
 setkey CFBundleVersion $VERSION
+# the phone app that goes with this one (the first screen asks for it to be updated when the phone has an older one)
+PHONE_CODE=$(sed -n 's/^ *versionCode *= *\([0-9]*\).*/\1/p' "$(dirname "$0")/../artemis/app/build.gradle" 2>/dev/null | head -1)
+[ -n "$PHONE_CODE" ] && setkey SorasPhoneVersionCode "$PHONE_CODE"
 setkey LSMinimumSystemVersion 26.0
 setkey NSHumanReadableCopyright "Soras · GPLv3 · based on Moonlight macOS Enhanced (© SkyHua and contributors)"
 # the languages Selucid adds beyond Moonlight's own (en, zh-Hans, and ko which goes into Moonlight's build):

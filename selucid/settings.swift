@@ -70,6 +70,13 @@ struct PhoneSetting: Identifiable, Equatable {
         if kind == .list && summary == entryName { return "" }
         return summary
     }
+    /// A list whose chosen value has no room beside the title in a column that wide: its button goes on a
+    /// line of its own, under the title, so the choice is never cut short ("Borderless window (recommended)")
+    func listBelow(column: CGFloat) -> Bool {
+        guard kind == .list, column > 0 else { return false }
+        let need = TextMeasure.width(entryName, 11, .regular) + 38      // (what is chosen now, as the row's height goes by)
+        return need > SettingRow.pickerCap(title: title, column: column)
+    }
     /// About how tall its row is in a column that wide, with all of its text shown
     /// (used to fill the columns evenly; the real height is whatever the row turns out to be)
     func rowHeight(width: CGFloat) -> CGFloat {
@@ -78,16 +85,17 @@ struct PhoneSetting: Identifiable, Equatable {
         let control: CGFloat            // what the control takes of the title's line
         switch kind {
         case .check: control = 40
-        case .list: control = Swift.min(SettingRow.pickerWidth, TextMeasure.width(entryName, 11, .regular) + 38)
+        case .list: control = Swift.min(SettingRow.pickerCap(title: title, column: width), TextMeasure.width(entryName, 11, .regular) + 38)
         case .edit: control = 96
         case .seek: control = TextMeasure.width(seekText(max), 12, .medium) + 2
         case .link: control = 92
         case .action: control = 60
         default: control = 82
         }
-        let titleRoom = inner - control - 8 - (dirty ? 12 : 0) - (lock.isEmpty ? 0 : 15)
+        let below = listBelow(column: width)
+        let titleRoom = below ? inner : inner - control - 8 - (dirty ? 12 : 0) - (lock.isEmpty ? 0 : 15)
         var top = TextMeasure.height(title, 12.5, .medium, titleRoom)
-        var h: CGFloat = 14
+        var h: CGFloat = 14 + (below ? 3 + 22 : 0)
         if kind == .check {
             // the switch is narrow, so the text stays beside it
             if !subtitle.isEmpty { top += 2 + TextMeasure.height(subtitle, 10.5, .regular, inner - control - 8) }
@@ -149,6 +157,10 @@ struct PhoneCategory: Identifiable, Equatable {
         case "category_audio_settings": return "speaker.wave.2"
         case "category_host_settings": return "desktopcomputer"
         case "category_general_settings": return "gearshape"
+        // (the Mac's own pages in the settings window: PlainSettingsView)
+        case "mac_stream": return "slider.horizontal.3"
+        case "mac_hud": return "speedometer"
+        case "mac_mouse": return "cursorarrow.motionlines"
         default:
             if title.contains("오디오") || title.lowercased().contains("audio") { return "speaker.wave.2" }   // lang: keep (the phone's own section names)
             if title.contains("호스트") || title.lowercased().contains("host") { return "desktopcomputer" }   // lang: keep (the phone's own section names)
@@ -164,7 +176,9 @@ struct PhoneCategory: Identifiable, Equatable {
         case "category_ui_settings": return Color(red: 0.11, green: 0.11, blue: 0.12)
         case "category_onscreen_controls": return Color(red: 1.0, green: 0.58, blue: 0.0)
         case "category_virtual_trackpad_settings": return Color(red: 0.2, green: 0.67, blue: 0.86)
-        case "category_perf_monitor_settings": return Color(red: 0.2, green: 0.78, blue: 0.35)
+        case "category_perf_monitor_settings", "mac_hud": return Color(red: 0.2, green: 0.78, blue: 0.35)
+        case "mac_stream": return Color(red: 0.0, green: 0.48, blue: 1.0)
+        case "mac_mouse": return Color(red: 0.35, green: 0.34, blue: 0.84)
         case "category_input_settings", "category_special_key_layout", "category_advanced_settings",
              "category_settings_misc": return Color(red: 0.56, green: 0.56, blue: 0.58)
         default:
@@ -361,7 +375,14 @@ struct SettingsPanel: View {
     var hudLink = true
     @State private var gridHeight: CGFloat = 0
 
-    private let sidebarWidth: CGFloat = 192, headerHeight: CGFloat = 46, footerHeight: CGFloat = 56, rowHeight: CGFloat = 30
+    private let headerHeight: CGFloat = 46, footerHeight: CGFloat = 56, rowHeight: CGFloat = 30
+    /// As wide as the longest category name needs (English and German ones are long), within reason
+    private var sidebarWidth: CGFloat { SettingsPanel.sidebarWidth(p.cats, least: 192) }
+    static func sidebarWidth(_ cats: [PhoneCategory], least: CGFloat) -> CGFloat {
+        let widest = cats.map { TextMeasure.width($0.title, 13, .semibold) }.max() ?? 0
+        // (icon 20 + gap 8, the changed dot 6 + its gap, the row's and the list's padding)
+        return max(least, min(280, (widest + 20 + 8 + 14 + 14 + 16 + 4).rounded(.up)))
+    }
 
     var body: some View {
         Group {
@@ -782,14 +803,14 @@ private struct SettingsGrid: View {
                 VStack(spacing: 6) {
                     ForEach(column) { card in
                         if card.inside.isEmpty {
-                            SettingRow(item: card.main, p: p)
+                            SettingRow(item: card.main, p: p, column: columnWidth)
                         } else {
                             // the switch, and under it, in the same card, what it brings out
                             VStack(spacing: 0) {
-                                SettingRow(item: card.main, p: p, inCard: true)
+                                SettingRow(item: card.main, p: p, inCard: true, column: columnWidth)
                                 ForEach(card.inside) { sub in
                                     Rectangle().fill(Color.ink.opacity(0.08)).frame(height: 1).padding(.horizontal, 10)
-                                    SettingRow(item: sub, p: p, inCard: true)
+                                    SettingRow(item: sub, p: p, inCard: true, column: columnWidth)
                                         .transition(.opacity.combined(with: .move(edge: .top)))
                                 }
                             }
@@ -809,11 +830,21 @@ private struct SettingsGrid: View {
 /// One setting: what it is on the left, its control on the right, what it does underneath (all of it, on as
 /// many lines as it takes)
 struct SettingRow: View {
-    static let pickerWidth: CGFloat = 180      // widest a list's button gets
+    static let pickerWidth: CGFloat = 180      // widest a list's button gets where the column is narrow
+    /// The widest a list's button gets in a column that wide: wider than usual (up to 250) where the title
+    /// still fits on its line beside it (English and German names of a choice are long: "Borderless window (recommended)")
+    static func pickerCap(title: String, column: CGFloat) -> CGFloat {
+        guard column > 0 else { return pickerWidth }
+        let free = column - 20 - TextMeasure.width(title, 12.5, .medium) - 8 - 12 - 15
+        return max(pickerWidth, min(250, free.rounded(.down)))
+    }
+
     var item: PhoneSetting
     @ObservedObject var p: PhoneSettingsModel
     /// Part of a card shared with other settings (the card draws the background)
     var inCard = false
+    /// The column this row is in (0: not known)
+    var column: CGFloat = 0
     @State private var hover = false
     @State private var typed = ""              // edit field / typed custom value
     @State private var typing = false          // the custom value field of a Mac list is out
@@ -835,6 +866,7 @@ struct SettingRow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
+                let below = item.listBelow(column: column)
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .center, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -848,8 +880,10 @@ struct SettingRow: View {
                             if item.kind == .check { explanation }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        control
+                        if !below { control }
                     }
+                    // a list with a long choice: its button on a line of its own, at the right as the others are
+                    if below { control.frame(maxWidth: .infinity, alignment: .trailing) }
                     // under a wide control the text gets the whole width
                     if item.kind != .check { explanation }
                 }
@@ -938,7 +972,8 @@ struct SettingRow: View {
                 }
                 if !item.values.contains(item.text) { Text(item.text.isEmpty ? "–" : item.text).tag(item.text) }
             }
-            .labelsHidden().controlSize(.small).frame(maxWidth: SettingRow.pickerWidth).fixedSize().disabled(!usable)
+            .labelsHidden().controlSize(.small).frame(maxWidth: item.listBelow(column: column) ? max(column - 20, SettingRow.pickerWidth) : SettingRow.pickerCap(title: item.title, column: column))
+            .fixedSize().disabled(!usable)
         case .seek:
             Text(item.seekText(dragging.map { Int($0) } ?? item.number))
                 .font(.system(size: 12, weight: .medium)).monospacedDigit().lineLimit(1)
@@ -1100,5 +1135,416 @@ struct FlyingGear: View, Animatable {
             .opacity(progress > 0.015 && progress < 0.985 && to.width > 0 ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+// MARK: - The settings in a window of their own (the pill's settings switched off)
+
+/// With "알약에 설정 표시" off, the pill keeps only what is used all the time, and all that was under it is
+/// here: a plain window (no glass), opened from the menu bar's "설정" menu. On its left the Mac's own pages
+/// (stream, status display, pointer) and then the phone app's categories; the chosen one on the right.
+final class PlainSettings: NSObject, NSWindowDelegate {
+    static let shared = PlainSettings()
+    private var window: NSWindow?
+    private weak var model: ChromeModel?
+
+    func show(_ m: ChromeModel) {
+        model = m
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 920, height: 640),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentMinSize = NSSize(width: 720, height: 460)
+            w.delegate = self
+            let host = NSHostingView(rootView: PlainSettingsView(m: m, p: m.phone))
+            host.sizingOptions = []
+            w.contentView = host
+            w.center()
+            window = w
+        }
+        window?.title = T("Soras 설정")
+        m.phone.open()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+    func close() { if window?.isVisible == true { window?.close() } }
+    func windowWillClose(_ n: Notification) {
+        // (the phone app's settings are let go of, unless they are open somewhere else too)
+        if let m = model, m.open != .settings { m.phone.close() }
+    }
+}
+
+struct PlainSettingsView: View {
+    @ObservedObject var m: ChromeModel
+    @ObservedObject var p: PhoneSettingsModel
+    /// One of the Mac's pages; nil: one of the phone app's categories (p.selected)
+    @State private var mac: String? = "mac_stream"
+
+    private var macPages: [PhoneCategory] {
+        [PhoneCategory(id: "mac_stream", title: T("스트림"), items: []),
+         PhoneCategory(id: "mac_hud", title: T("스트리밍 상태 표시"), items: []),
+         PhoneCategory(id: "mac_mouse", title: T("마우스 자동 전환"), items: [])]
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+                .frame(width: SettingsPanel.sidebarWidth(macPages + p.cats, least: 216))
+                .frame(maxHeight: .infinity, alignment: .top)
+                .background(Color(nsColor: BrowseColors.sidebar))
+            page
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .background(Color(nsColor: BrowseColors.page))
+        }
+        .font(.system(size: 12.5))
+        .followsLanguage()
+    }
+
+    private func section(_ text: String) -> some View {
+        Text(text).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+            .padding(.horizontal, 8).padding(.bottom, 4)
+    }
+
+    private var sidebar: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 2) {
+                section("Mac")
+                ForEach(macPages) { c in
+                    SidebarRow(cat: c, selected: mac == c.id, height: 30) { mac = c.id }
+                }
+                section(T("휴대폰 앱")).padding(.top, 14)
+                if p.cats.isEmpty {
+                    Text(T("스마트폰 설정을 기다리는 중")).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 8)
+                }
+                ForEach(p.cats) { c in
+                    SidebarRow(cat: c, selected: mac == nil && c.id == p.category?.id, height: 30) {
+                        p.selected = c.id
+                        mac = nil
+                    }
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 12)
+        }
+        .scrollIndicators(.never)
+    }
+
+    @ViewBuilder private var page: some View {
+        switch mac {
+        case "mac_stream": macPage(macPages[0]) { w in PlainStream(m: m, width: w) }
+        case "mac_hud": macPage(macPages[1]) { w in PlainHud(m: m, width: w) }
+        case "mac_mouse":
+            macPage(macPages[2]) { w in
+                PlainMouse(m: m, width: w) {
+                    p.selected = "category_moon_settings"
+                    mac = nil
+                }
+            }
+        default: phonePage
+        }
+    }
+
+    /// One of the Mac's pages: its name at the top, what is on it under that (it scrolls when it is long)
+    private func macPage<C: View>(_ c: PhoneCategory, @ViewBuilder _ content: @escaping (CGFloat) -> C) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                CategoryIcon(cat: c, size: 24)
+                Text(c.title).font(.system(size: 15, weight: .semibold)).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 46)
+            GeometryReader { g in
+                ScrollView(.vertical) {
+                    content(max(g.size.width - 48, 240))
+                        .padding(.horizontal, 24).padding(.top, 4).padding(.bottom, 20)
+                        .frame(width: g.size.width, alignment: .topLeading)
+                }
+            }
+        }
+    }
+
+    /// One of the phone app's categories, as the computers' window shows it (SettingsFill)
+    private var phonePage: some View {
+        let parts = SettingsPanel(m: m, p: p, hudLink: false)
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                if let cat = p.category, !p.cats.isEmpty { parts.header(cat) } else { Spacer(minLength: 0) }
+            }
+            .padding(.horizontal, 24)
+            .frame(height: 46)
+            if p.cats.isEmpty {
+                parts.waiting.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let cat = p.category {
+                GeometryReader { g in
+                    let contentWidth = max(g.size.width - 48, 240)
+                    let columns = max(1, min(4, Int((contentWidth + 10) / 292)))
+                    let columnWidth = (contentWidth - CGFloat(columns - 1) * 10) / CGFloat(columns)
+                    ScrollView(.vertical) {
+                        SettingsGrid(items: cat.items, columns: columns, columnWidth: columnWidth, p: p)
+                            .id(cat.id)
+                            .padding(.horizontal, 24).padding(.top, 4)
+                            .frame(width: g.size.width, alignment: .topLeading)
+                    }
+                }
+                Rectangle().fill(Color.ink.opacity(0.12)).frame(height: 1)
+                parts.footer.padding(.horizontal, 8)
+            }
+        }
+    }
+}
+
+/// A group of rows in the settings window
+struct PlainBox<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12, content: content)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.ink.opacity(0.06)))
+    }
+}
+
+/// A switch with its name and, under the name, what it does
+struct PlainSwitch: View {
+    var title: String
+    var text: String? = nil
+    var on: Binding<Bool>
+    var body: some View {
+        HStack(alignment: text == nil ? .center : .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).font(.system(size: 13, weight: .medium)).fixedSize(horizontal: false, vertical: true)
+                if let text {
+                    Text(text).font(.system(size: 11.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+            Toggle("", isOn: on).toggleStyle(.switch).labelsHidden().accessibilityLabel(title)
+        }
+    }
+}
+
+/// What the control centre has: where the settings are, the window's shape, the clipboard, the picture
+struct PlainStream: View {
+    @ObservedObject var m: ChromeModel
+    var width: CGFloat
+    @ObservedObject private var clip = ClipboardShare.shared
+    var body: some View {
+        let s = m.state, p = m.pick
+        let canEdit = m.canEdit
+        let splitOk = canEdit && s.splitAllowed
+        let newer = m.live.phoneV2 || !m.live.phoneLinked
+        VStack(alignment: .leading, spacing: 12) {
+            PlainBox {
+                PlainSwitch(title: T("다이나믹 아일랜드에 설정 표시"),
+                            text: T("끄면 다이나믹 아일랜드에는 상태, 소리, 전체 화면, 전원만 남고 설정은 이 창에서 바꿉니다."),
+                            on: Binding(get: { m.pillSettings }, set: { m.setPillSettings($0) }))
+            }
+            PlainBox {
+                PlainSwitch(title: T("창 비율 고정"),
+                            text: T("켜면 창이 화면 비율에 딱 맞고, 끄면 창 크기를 마음대로 바꿀 수 있습니다"),
+                            on: Binding(get: { m.lockShape }, set: { m.lockShape = $0 }))
+                Divider()
+                PlainSwitch(title: T("클립보드 공유"),
+                            text: T("Mac에서 복사한 글을 PC에 붙여 넣고, PC에서 복사한 글을 Mac에 붙여 넣을 수 있습니다 (글만)"),
+                            on: Binding(get: { clip.on && newer }, set: { clip.on = $0 }))
+                    .disabled(!newer)
+                if clip.on && newer { ClipboardLimit().frame(maxWidth: 420, alignment: .leading) }
+            }
+            PlainBox {
+                row(T("해상도")) {
+                    if !s.haveConfig {
+                        Text(T("스마트폰 설정을 기다리는 중")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if p.split != 0 {
+                        Text(T("화면 분할이 활성화되어 있습니다.")).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if s.split != 0 {
+                            Button(T("지금 화면에 다시 맞추기")) { m.refitSplit() }
+                                .disabled(!canEdit || m.splitFits)
+                                .help(m.splitFits ? T("이미 지금 화면에 맞습니다.") : T("창이 있는 화면에 맞는 해상도로 스트림을 다시 시작합니다."))
+                        }
+                    } else {
+                        Picker("", selection: Binding(get: { "\(p.w)x\(p.h)" }, set: { id in
+                            if let o = m.resOptions.first(where: { $0.id == id }) { m.pickResolution(o.w, o.h) }
+                        })) {
+                            ForEach(m.resOptions) { Text($0.label).tag($0.id) }
+                        }
+                        .labelsHidden().disabled(!canEdit).fixedSize()
+                    }
+                    Spacer(minLength: 0)
+                }
+                row(T("화면 분할")) {
+                    Toggle("", isOn: Binding(get: { p.split != 0 }, set: { m.pickSplit($0 ? p.splitChoice : 0) }))
+                        .toggleStyle(.switch).labelsHidden().disabled(!splitOk)
+                    Segments(choices: [(1, T("원본")), (2, "50%")],
+                             selection: Binding(get: { p.splitChoice }, set: { m.pickSplit($0) }), equal: true)
+                        .frame(width: 120).disabled(!splitOk || p.split == 0)
+                    Spacer(minLength: 0)
+                }
+                if s.haveConfig && s.model == 3 { warn(T("화면 분할은 Mac 모델을 골라야 쓸 수 있습니다")) }
+                row(T("프레임")) {
+                    Segments(choices: [30, 60, 90, 120].map { ($0, "\($0)") },
+                             selection: Binding(get: { p.fps }, set: { m.pickFps($0) }), equal: true)
+                        .frame(maxWidth: 220).disabled(!canEdit)
+                    Spacer(minLength: 0)
+                }
+                if let w = m.fpsWarning { warn(w) }
+            }
+            PlainBox { BitrateControl(m: m) }
+            HStack {
+                Spacer(minLength: 0)
+                Button(m.applyTitle) { m.applyPick() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!(canEdit && m.dirty))
+            }
+        }
+        .font(.system(size: 13))
+        .frame(width: min(width, 620), alignment: .leading)
+    }
+    private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(spacing: 10) {
+            Text(title).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .frame(width: StreamBlocks.label, alignment: .leading)
+            content()
+        }
+        .frame(minHeight: 24)
+    }
+    private func warn(_ text: String) -> some View {
+        Text(text).font(.system(size: 11.5)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, StreamBlocks.label + 10)
+    }
+}
+
+/// The status display: its switch and, when it is on, all that HudPage has
+struct PlainHud: View {
+    @ObservedObject var m: ChromeModel
+    var width: CGFloat
+    var body: some View {
+        let on = m.state.hudOn
+        let w = min(width, HudSettings.width + 28)
+        VStack(alignment: .leading, spacing: 12) {
+            PlainBox {
+                PlainSwitch(title: T("스트리밍 상태 표시"), on: Binding(get: { on }, set: { m.setHud($0) }))
+            }
+            if on {
+                PlainBox { HudSettings(m: m, width: w - 28) }
+            }
+        }
+        .frame(width: w, alignment: .leading)
+    }
+}
+
+/// The pointer going in and out by itself: what MousePage has and, under it, the advanced settings
+struct PlainMouse: View {
+    @ObservedObject var m: ChromeModel
+    var width: CGFloat
+    /// To the phone app's "Mac 연결" settings (the kind of full screen is chosen there)
+    var toPhone: () -> Void
+    @ObservedObject private var mouse = MouseAuto.shared
+    var body: some View {
+        let newer = m.live.phoneV2 || !m.live.phoneLinked
+        let on = mouse.on && newer
+        VStack(alignment: .leading, spacing: 12) {
+            PlainBox {
+                PlainSwitch(title: T("마우스 자동 전환"),
+                            text: T("포인터가 화면 위로 들어오면 PC를 조작하고, 가장자리 밖으로 나가면 Mac으로 돌아옵니다"),
+                            on: Binding(get: { on }, set: { mouse.on = $0 }))
+                    .disabled(!newer)
+                if !newer {
+                    Text(T("휴대폰의 Soras 앱을 최신 버전으로 업데이트하면 쓸 수 있습니다."))
+                        .font(.system(size: 11.5)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if on {
+                PlainBox {
+                    // (with the advanced settings in use these two are theirs)
+                    if !mouse.advanced {
+                        Text(T("드나드는 곳")).font(.system(size: 12, weight: .semibold))
+                        EdgeMap(zones: $mouse.zones)
+                        PlainSwitch(title: T("밀어서 나가기"), on: $mouse.push)
+                        Divider()
+                    }
+                    PlainSwitch(title: T("전체 화면에서도 활성화"), text: m.macosFullScreen ? T("테두리 없는 창 모드에서만 가능합니다.") : nil,
+                                on: m.macosFullScreen ? .constant(false) : $mouse.fullScreen)
+                        .disabled(m.macosFullScreen)
+                    if m.macosFullScreen {
+                        Button(T("전체 화면 방식 바꾸기")) { toPhone() }
+                    }
+                    if mouse.fullScreen && !m.macosFullScreen { EdgeNote(text: T("전체 화면에서는 서브 모니터 등 다른 화면과 이어진 가장자리에서만 활성화해 주세요.")) }
+                    if m.state.split != 0 { EdgeNote(text: T("화면 분할 중에는 서브 모니터 등 다른 화면과 이어진 가장자리에서만 활성화해 주세요.")) }
+                    Text(T("게임 중엔 끄는 걸 추천합니다."))
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Text(T("고급 설정")).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 4)
+                MouseAdvancedPage(m: m, plain: width)
+            }
+        }
+        .frame(width: width, alignment: .leading)
+    }
+}
+
+/// The pill's settings leave it for the menu bar, or come back from it: a drop of glass with the two buttons
+/// in it goes from where they were on the pill up to the "설정" title (getting smaller, and gone there), or
+/// from the title down to the pill.
+enum PillFlight {
+    private final class Free: NSWindow {
+        // (macOS would keep it below the menu bar)
+        override func constrainFrameRect(_ r: NSRect, to s: NSScreen?) -> NSRect { r }
+    }
+    private static var flying: NSWindow?
+
+    /// from, to: on the screen. fadeIn: it comes out of the menu bar (it shows itself as it leaves, and stays
+    /// to the end); otherwise it goes into it (there from the start, and fades as it arrives).
+    static func run(from: NSRect, to end: NSRect, fadeIn: Bool = false, done: @escaping () -> Void = {}) {
+        flying?.orderOut(nil); flying = nil
+        guard !GlassStage.reduced else { done(); return }
+        let w = Free(contentRect: from, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.ignoresMouseEvents = true
+        w.isReleasedWhenClosed = false
+        w.level = NSWindow.Level(rawValue: NSWindow.Level.mainMenu.rawValue + 2)
+        w.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        let host = NSHostingView(rootView: PillFlightDrop())
+        host.sizingOptions = []
+        w.contentView = host
+        w.alphaValue = fadeIn ? 0 : 1
+        w.orderFrontRegardless()
+        flying = w
+        ValueSpring.run(w, response: 0.58 * SLOW, damping: 0.9, step: { t in
+            let x = min(max(t, 0), 1)
+            func mix(_ a: CGFloat, _ b: CGFloat) -> CGFloat { a + (b - a) * x }
+            // (the size changes faster than the way is gone: it is a small drop for most of the flight)
+            let quick = 1 - pow(1 - x, 2.4)
+            let wide = from.width + (end.width - from.width) * quick
+            let high = from.height + (end.height - from.height) * quick
+            w.setFrame(NSRect(x: mix(from.midX, end.midX) - wide / 2, y: mix(from.midY, end.midY) - high / 2, width: wide, height: high),
+                       display: true)
+            w.alphaValue = fadeIn ? min(1, x / 0.15) : (x < 0.82 ? 1 : max(0, 1 - (x - 0.82) / 0.18))
+        }, done: {
+            w.orderOut(nil)
+            if flying === w { flying = nil }
+            done()
+        })
+    }
+}
+
+private struct PillFlightDrop: View {
+    var body: some View {
+        GeometryReader { g in
+            // (the two buttons as they are on the pill, as large as the drop has room for)
+            let k = min(1, max(0.5, (g.size.width - 6) / 58), max(0.5, (g.size.height - 2) / 26))
+            ZStack {
+                Color.clear.glassEffect(.regular, in: .capsule)
+                HStack(spacing: 13) {
+                    Image(systemName: "switch.2").font(.system(size: 13, weight: .medium))
+                    Image(systemName: "gearshape.fill").font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(Color.ink.opacity(0.85))
+                .scaleEffect(k)
+            }
+            .frame(width: g.size.width, height: g.size.height)
+        }
+        .padding(1)
     }
 }

@@ -83,6 +83,11 @@ enum FrameSpring {
         }
         running[id] = ticker
     }
+    /// The window is left where it is now (its `done` is not called)
+    static func stop(_ w: NSWindow) {
+        let id = ObjectIdentifier(w)
+        running[id]?.stop(); running[id] = nil
+    }
 }
 
 /// A number from 0 to 1 on a spring (past 1 and back, if the damping lets it), handed to `step` on every frame
